@@ -433,7 +433,11 @@ test("copies SQL and restores edits without auto-running a draft", async ({page}
   await page.locator("#playground-copy").click();
   expect(await page.evaluate(() => (window as any).lastCopy)).toContain('Parameters: ["active"]');
   const code = prefix + 'query = db.select_from("person").select("first_name")\ncompiled = query.compile()';
-  await replaceQuery(page, code);
+  // Set the exact draft without depending on browser-specific paste indentation.
+  await page.evaluate(text => {
+    const m = (window as any).monaco;
+    m.editor.getModel(m.Uri.parse("file:///workspace/query.py")).setValue(text);
+  }, code);
   await page.locator("#playground-share").click();
   const link = new URL(await page.evaluate(() => (window as any).lastCopy));
   expect(JSON.parse(new URLSearchParams(link.hash.slice(1)).get("code")!)[1]).toBe(code);
