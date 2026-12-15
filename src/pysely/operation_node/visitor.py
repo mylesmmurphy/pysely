@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from .nodes import (
+    AggregateNode,
     AliasNode,
     AndNode,
     BinaryOperationNode,
@@ -78,7 +79,12 @@ class OperationNodeVisitor:
         for part in node.table:
             self.visit(part)
 
+    def visit_AggregateNode(self, node: AggregateNode) -> None:
+        self.visit(node.argument)
+
     def visit_SelectQueryNode(self, node: SelectQueryNode) -> None:
+        if node.source_query:
+            self.visit(node.source_query)
         for table in node.from_:
             self.visit(table)
         for join in node.joins:
@@ -108,6 +114,10 @@ class OperationNodeVisitor:
 
     def visit_InsertQueryNode(self, node: InsertQueryNode) -> None:
         self.visit(node.into)
+        if node.conflict:
+            self.visit(node.conflict)
+        for column in node.conflict_updates:
+            self.visit(column)
         for column in node.columns:
             self.visit(column)
         for row in node.values:

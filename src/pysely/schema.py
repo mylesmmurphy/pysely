@@ -4,7 +4,12 @@ from collections.abc import Mapping, Sequence
 from collections.abc import Set as AbstractSet
 from dataclasses import dataclass
 from typing import (
+    Annotated,
+    TypeAlias,
+    TypeVar,
     cast,
+    get_args,
+    get_origin,
     get_type_hints,
 )
 
@@ -20,6 +25,10 @@ from pysely.operation_node import (
     ValueListNode,
     ValueNode,
 )
+
+_T = TypeVar("_T")
+Generated: TypeAlias = Annotated[_T, "pysely.generated"]
+GeneratedAlways: TypeAlias = Annotated[_T, "pysely.generated_always"]
 
 COMPARISON_OPERATORS = frozenset({"=", "!=", "<>", "<", "<=", ">", ">="})
 NULL_OPERATORS = frozenset({"is", "is not"})
@@ -50,7 +59,7 @@ class Schema:
     def from_type(cls, database: type[object]) -> Schema:
         return cls(
             {
-                name: get_type_hints(row)
+                name: get_type_hints(row, include_extras=True)
                 for name, row in get_type_hints(database).items()
                 if not name.startswith("_")
             }
@@ -142,3 +151,10 @@ class Schema:
         if unknown:
             names = ", ".join(sorted(unknown))
             raise InvalidQueryError(f"Unknown column for {table}: {names}")
+        for name in values:
+            annotation = self.tables[table][name]
+            if (
+                get_origin(annotation) is Annotated
+                and "pysely.generated_always" in get_args(annotation)[1:]
+            ):
+                raise InvalidQueryError(f"Cannot write generated column {table}.{name}")

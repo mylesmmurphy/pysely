@@ -47,3 +47,28 @@ body:has(.pysely-playground) .md-content { min-width: 0; }
   .pysely-playground__panes section + section { border-left: 0; }
   .pysely-editor { height: clamp(240px, 50dvh, 400px); }
 }
+.pysely-playground__toolbar { gap: 8px; font-size: 14px; }
+.pysely-playground__toolbar :is(select,button) { color: var(--md-default-fg-color); background: var(--md-default-bg-color); }
+.pysely-playground__tabs { flex-wrap: wrap; }
+#playground-review { background: #eea52622; padding: .6rem; }
+#playground-feedback { font-size: .66rem; }
+#playground-feedback:empty { display:none; }
+#playground-types, #playground-results { font: 14px/1.8 var(--md-code-font-family); padding: 1em; overflow: auto; white-space: pre-wrap; }
+#playground-results table { margin-bottom: 1em; width: 100%; }
+#playground-problems button, #playground-error { display: block; padding: .45rem .8rem; width: 100%; text-align: left; cursor: pointer; color: var(--md-default-fg-color); background: #ed635914; font: 13px/1.5 var(--md-code-font-family); overflow-wrap:anywhere; }
+#playground-problems button:hover, #playground-error:hover { text-decoration: underline; }
+#playground-problems { max-height: 6em; overflow: auto; }
+.pysely-playground__parameters { flex-wrap:wrap; overflow-wrap:anywhere; }
+html.py-embedded .md-header, html.py-embedded .md-footer, html.py-embedded .md-sidebar,
+html.py-embedded .md-content__inner > :not(#playground-workbench), html.py-embedded .pysely-playground__panes section:first-child,
+html.py-embedded .pysely-playground__toolbar > :not(#playground-intelligence-status):not(#playground-status),
+html.py-embedded .pysely-playground__parameters {display:none}
+html.py-embedded .pysely-playground__panes {grid-template-columns:minmax(0,1fr) minmax(0,1fr)}
+html.py-embedded .md-content__inner,html.py-embedded .md-main__inner {margin:0;padding:0}
+html.py-embedded .pysely-editor {height:calc(100dvh - 6rem)}
+@media(max-width:760px) {
+  html.py-embedded .pysely-playground__panes {grid-template-columns: minmax(0,1fr)}
+  html.py-embedded .pysely-playground__panes section:last-child {display:none}
+}
+#playground-run { color:var(--md-default-bg-color); background:var(--py-accent); border-color:var(--py-accent); }
+#playground-execute { color:var(--py-accent); background:var(--py-soft); }

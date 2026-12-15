@@ -17,9 +17,9 @@ Pysely is pre-alpha and **not production-ready**. APIs may change.
 
 ## Know the boundaries
 
-- String-based writes do not yet have schema-specific static checking.
+- Write payloads are checked statically. Database constraints still apply at execution.
 - Exact result types have limits for wide rows, lists, and dynamic aliases.
-- CTEs, aggregates, and DDL are not a complete typed SQL surface.
+- [Derived queries](advanced.md) preserve row types and check outer comparisons. Migrations support SQLite only.
 - SQL Server and PGlite currently support offline compilation, not execution.
 
 See [Schema and typing](typing.md#current-limits) for precise typing boundaries.

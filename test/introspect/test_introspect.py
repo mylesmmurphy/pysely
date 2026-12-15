@@ -4,6 +4,8 @@ import sqlite3
 import subprocess
 import sys
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
 
 import pytest
 
@@ -13,6 +15,8 @@ from pysely.introspect import (
     SQLITE_TYPES,
     IntrospectedColumn,
     IntrospectedTable,
+    introspect_mysql,
+    introspect_postgres,
     introspect_sqlite,
     parse_overrides,
     render_tables,
@@ -60,9 +64,10 @@ def test_sqlite_introspection_reads_types_nullability_and_keys(tmp_path: Path) -
     assert pet.columns[1].foreign_key == "person.id"
     source = render_tables(tables, SQLITE_TYPES, dialect="sqlite")
     assert "class PersonTable:" in source
-    assert "    id: int  # primary key" in source
+    assert "from pysely import Generated, SchemaDefinition" in source
+    assert "    id: Generated[int]  # primary key" in source
     assert "    last_name: str | None" in source
-    assert "    score: float  # default 0" in source
+    assert "    score: Generated[float]  # default 0" in source
     assert "    owner_id: int  # references person.id" in source
     assert "    born: str | None" in source
     assert source.endswith(
@@ -72,6 +77,106 @@ def test_sqlite_introspection_reads_types_nullability_and_keys(tmp_path: Path) -
     # The output feeds the generator unchanged.
     generated = generate(source)
     assert "class PersonQuery(" in generated
+
+
+def test_sqlite_rowid_and_computed_columns(tmp_path: Path) -> None:
+    path = tmp_path / "db.sqlite"
+    connection = sqlite3.connect(path)
+    try:
+        connection.executescript(
+            """
+            create table calc (
+                id integer primary key autoincrement,
+                original integer not null,
+                doubled integer as (original * 2) stored not null,
+                optional text as (nullif(original, 0)) virtual,
+                nickname text default 'guest'
+            );
+            create table paired (
+                first_id integer not null, second_id integer not null,
+                primary key(first_id, second_id)
+            );
+            create table explicit (custom_id integer primary key) without rowid;
+            create table descending (desc_id integer primary key desc);
+            create table short_type (short_id int primary key not null);
+            """
+        )
+    finally:
+        connection.close()
+    tables = introspect_sqlite(str(path))
+    source = render_tables(tables, SQLITE_TYPES, dialect="sqlite")
+    assert "from pysely import Generated, GeneratedAlways, SchemaDefinition" in source
+    assert "    id: Generated[int]  # primary key" in source
+    assert "    doubled: GeneratedAlways[int]\n" in source
+    assert "    optional: GeneratedAlways[str | None]\n" in source
+    assert "    nickname: Generated[str | None]  # default 'guest'" in source
+    for name in ("first_id", "second_id", "custom_id", "short_id"):
+        assert f"    {name}: int  # primary key" in source
+    # A descending inline key is a nullable, indexed column in SQLite.
+    assert "    desc_id: int | None  # primary key" in source
+    generate(source)
+
+
+async def test_postgres_identity_and_computed_columns(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    base = {
+        "table_name": "invoice",
+        "data_type": "integer",
+        "nullable": False,
+        "column_default": None,
+        "is_generated": "NEVER",
+        "identity_generation": None,
+    }
+    rows = [
+        {**base, "column_name": "id", "identity_generation": "ALWAYS"},
+        {**base, "column_name": "sequence", "identity_generation": "BY DEFAULT"},
+        {**base, "column_name": "amount", "column_default": "0"},
+        {**base, "column_name": "tax", "is_generated": "ALWAYS", "nullable": True},
+        {**base, "column_name": "customer_id"},
+    ]
+    connection = AsyncMock()
+    connection.fetch.side_effect = [rows, [], []]
+    driver = SimpleNamespace(connect=AsyncMock(return_value=connection))
+    monkeypatch.setitem(sys.modules, "asyncpg", driver)
+    tables = await introspect_postgres("test")
+    connection.close.assert_awaited_once()
+    assert "c.identity_generation" in connection.fetch.await_args_list[0].args[0]
+    source = render_tables(tables, POSTGRES_TYPES, dialect="postgres")
+    assert "    id: GeneratedAlways[int]\n" in source
+    assert "    sequence: Generated[int]\n" in source
+    assert "    amount: Generated[int]  # default 0" in source
+    assert "    tax: GeneratedAlways[int | None]\n" in source
+    assert "    customer_id: int\n" in source
+
+
+async def test_mysql_default_generated_is_writable(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    rows = [
+        ("item", "id", "int", "int", 0, None, "auto_increment", "PRI"),
+        ("item", "price", "int", "int", 0, "10", "", ""),
+        ("item", "rank", "int", "int", 0, None, "DEFAULT_GENERATED", ""),
+        ("item", "tax", "int", "int", 1, None, "VIRTUAL GENERATED", ""),
+        ("item", "total", "int", "int", 0, None, "STORED GENERATED", ""),
+        ("item", "units", "int", "int", 0, None, "", ""),
+    ]
+    cursor = AsyncMock()
+    cursor.fetchall.side_effect = [rows, []]
+    manager = AsyncMock()
+    manager.__aenter__.return_value = cursor
+    connection = SimpleNamespace(cursor=lambda: manager, ensure_closed=AsyncMock())
+    driver = SimpleNamespace(connect=AsyncMock(return_value=connection))
+    monkeypatch.setitem(sys.modules, "asyncmy", driver)
+    tables = await introspect_mysql("test")
+    connection.ensure_closed.assert_awaited_once()
+    source = render_tables(tables, MYSQL_TYPES, dialect="mysql")
+    assert "    id: Generated[int]  # primary key" in source
+    assert "    price: Generated[int]  # default 10" in source
+    assert "    rank: Generated[int]\n" in source
+    assert "    tax: GeneratedAlways[int | None]\n" in source
+    assert "    total: GeneratedAlways[int]\n" in source
+    assert "    units: int\n" in source
 
 
 def test_render_maps_enums_defaults_and_imports() -> None:
@@ -99,7 +204,7 @@ def test_render_maps_enums_defaults_and_imports() -> None:
     )
     assert "from typing import Literal" in source
     assert "class OrderLineTable:\n    # public.order_line\n" in source
-    assert "    id: int  # primary key; generated" in source
+    assert "    id: GeneratedAlways[int]  # primary key" in source
     assert '    status: Literal["new", "paid"]' in source
     assert "    total: Decimal | None" in source
     assert "    placed_at: datetime" in source

@@ -79,3 +79,11 @@ def test_playground_dialect_is_compilation_only() -> None:
     dialect = namespace["compilation_dialect"]("postgres")
 
     assert dialect.driver is None
+
+
+def test_playground_reports_runtime_error_location() -> None:
+    evaluate = runpy.run_path("docs/assets/playground.py")["evaluate_playground"]
+    tables = Path("docs/assets/examples/schema.py").read_text()
+    result = json.loads(evaluate(tables, "value = 1\ncompiled = value / 0", "sqlite"))
+    assert result["file"] == "query.py"
+    assert result["line"] == 2

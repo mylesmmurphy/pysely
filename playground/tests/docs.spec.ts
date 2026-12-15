@@ -1,7 +1,7 @@
 import { expect, test } from "@playwright/test";
 
 const pages = [
-  "/", "/getting-started/", "/queries/", "/typing/", "/typgen/",
+  "/", "/getting-started/", "/queries/", "/advanced/", "/typing/", "/typgen/",
   "/dialects/", "/project-status/", "/ROADMAP/", "/playground/",
   "/adr/0001-immutable-ast/", "/adr/0002-binding-profiles/",
   "/adr/0003-portable-typing/", "/adr/0004-diagnostic-recovery/",

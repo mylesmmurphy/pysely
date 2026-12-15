@@ -6,6 +6,7 @@ from collections.abc import Mapping
 import pytest
 
 from pysely import PostgresDialect, Pysely
+from pysely.dialect.postgres import PostgresConnectionLike
 from test.fixtures.generated import users
 
 
@@ -42,7 +43,7 @@ class FakePool:
         self.acquired += 1
         return self.connection
 
-    async def release(self, connection: FakeConnection) -> None:
+    async def release(self, connection: PostgresConnectionLike) -> None:
         assert connection is self.connection
         self.released += 1
 

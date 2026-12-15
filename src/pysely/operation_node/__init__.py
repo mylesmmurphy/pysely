@@ -1,4 +1,5 @@
 from .nodes import (
+    AggregateNode,
     AliasNode,
     AndNode,
     BinaryOperationNode,
@@ -26,6 +27,7 @@ from .transformer import OperationNodeTransformer
 from .visitor import OperationNodeVisitor
 
 __all__ = [
+    "AggregateNode",
     "AliasNode",
     "AndNode",
     "BinaryOperationNode",

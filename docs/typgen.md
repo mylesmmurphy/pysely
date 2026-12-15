@@ -20,16 +20,16 @@ without importing your code or connecting to a database.
 
 ```python
 # dbschema.py
-from pysely import SchemaDefinition
+from pysely import Generated, SchemaDefinition
 
 
 class PersonTable:
-    id: int
+    id: Generated[int]
     name: str
 
 
 class PetTable:
-    id: int
+    id: Generated[int]
     owner_id: int
     name: str
 
@@ -41,17 +41,62 @@ class DatabaseSchema(SchemaDefinition):
 
 The schema describes existing SQL tables. It does not create them.
 
+### Declare write behavior
+
+| Declaration | Insert | Update | Read |
+| --- | --- | --- | --- |
+| `name: str` | Required | Optional | `str` |
+| `nickname: str \| None` | Optional | Optional | `str \| None` |
+| `id: Generated[int]` | Optional | Optional | `int` |
+| `size: GeneratedAlways[int]` | Excluded | Excluded | `int` |
+
+Import `Generated` and `GeneratedAlways` from `pysely`. Use the marker on the
+outside, as in `Generated[str | None]`. Choose `Generated` for defaults and
+overridable IDs, and `GeneratedAlways` for computed or read-only columns.
+Review the markers after introspection. The database enforces required values
+and constraints at execution. Schema-backed builders also reject writes to
+read-only columns at runtime.
+
 ## 2. Generate the stub
 
 ```bash
 pysely typgen dbschema.py
 ```
 
-This writes `dbschema.pyi` beside `dbschema.py`.
+This writes `dbschema.pyi` beside `dbschema.py`. Regenerate existing stubs
+when upgrading. The join type parameters changed, so check helpers that
+explicitly annotate `DatabaseQuery`. The generated write types use closed
+`TypedDict` definitions. CI checks them with mypy 2.4.1 and Pyright 1.1.414.
 
 - The handwritten source is never overwritten.
-- An explicit `--output` must name that same adjacent stub.
+- With one schema, `--output` must name that same adjacent stub.
 - Commit both files and regenerate after schema edits.
+
+For multiple schemas, list their paths in one command. Each gets its own adjacent
+stub. No configuration file is needed.
+
+```bash
+pysely typgen dbschema.py billing/dbschema.py
+```
+
+### Refresh on save
+
+```bash
+pysely init
+pysely dev
+```
+
+Run `init` once in a new project. It creates `dbschema.py` and its stub and
+refuses to overwrite either file. For existing schemas skip `init`.
+`dev` watches `dbschema.py` by default. You can also list paths explicitly.
+
+```bash
+pysely typgen --watch dbschema.py billing/dbschema.py
+```
+
+The watcher checks file contents every 400 ms, leaves the last good stub
+in place during invalid edits, and stops on Ctrl+C. Use `--check` separately
+in CI. Query changes require no regeneration.
 
 ## 3. Configure the database
 
@@ -93,11 +138,33 @@ Write joins and selections in Python—no predefined query configuration.
 ## Check freshness in CI
 
 ```bash
-pysely typgen dbschema.py --check
+pysely typgen --check dbschema.py billing/dbschema.py
 ```
 
-Exits nonzero if the stub is missing or stale. It does not rewrite files or
-compare your declarations with a live database.
+`--check` reports every missing or stale stub and exits nonzero if any need
+updating. It never writes files or connects to your database.
+
+## Regenerate stubs before a commit
+
+If your project uses uv and [pre-commit](https://pre-commit.com/), add this
+local hook to `.pre-commit-config.yaml`. Adjust `files` to match your schema
+modules. Pre-commit passes the changed paths to `typgen`.
+
+```yaml
+repos:
+  - repo: local
+    hooks:
+      - id: pysely-typgen
+        name: Regenerate Pysely stubs
+        entry: uv run pysely typgen
+        language: system
+        files: ^(dbschema|billing/dbschema)\.py$
+        require_serial: true
+```
+
+Run `pre-commit install` once, then `pre-commit run pysely-typgen --all-files`
+to refresh all matching stubs. Review and stage any changed `.pyi` files with
+your schemas before committing.
 
 ## Start from an existing database
 

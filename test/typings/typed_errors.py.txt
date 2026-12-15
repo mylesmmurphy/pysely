@@ -5,7 +5,7 @@ no other line may. Calls stay on one line so pyright's call-level range does
 not spill onto neighbours.
 """
 
-from typing import LiteralString, assert_type
+from typing import Literal, LiteralString, NotRequired, TypedDict, assert_type
 
 from test.fixtures.dialects import postgres_dialect
 from test.fixtures.schema import DatabaseSchema
@@ -74,3 +74,48 @@ person.select("status").having(lambda eb: eb("status", "=", "bogus"))  # error
 person.select("first_name").union(person.select("last_name"))  # error
 person.select("first_name").union(person.select_as("last_name", "first_name"))  # error
 person.select("first_name").union(db.select_from("pet").select("name"))  # error
+
+# Writes preserve table, payload and projection types through chaining.
+db.insert_into("missing")  # error
+db.update_table("missing")  # error
+db.delete_from("missing")  # error
+db.insert_into("person").values({"first_name": "Ada"})  # error
+db.insert_into("person").values({"first_name": "Ada", "status": "no"})  # error
+db.insert_into("person").values({"first_name": "Ada", "status": "active", "id": None})  # error
+db.insert_into("person").values({"first_name": "Ada", "status": "active", "extra": 1})  # error
+db.insert_into("person").values({"first_name": "Ada", "status": "active"}).values({"status": "inactive"})  # error
+db.insert_into("toy").values({"pet_id": 1, "name": "ball", "price": 2.0, "total": 5.0})  # error
+db.update_table("toy").set({"total": 2.0})  # error
+db.update_table("person").set({"first_name": None})  # error
+db.update_table("person").where("id", "=", 1).set({"species": "cat"})  # error
+db.update_table("person").where("id", "=", "bad")  # error
+db.delete_from("pet").where("species", "=", "bird")  # error
+db.delete_from("pet").where_ref("owner_id", "=", "person.id")  # error
+db.delete_from("person").returning("pet.name")  # error
+db.delete_from("person").returning(["first_name", "missing"])  # error
+db.delete_from("person").returning("id", "missing")  # error
+db.delete_from("person").set({"first_name": "Ada"})  # error
+db.update_table("person").values({"status": "active", "first_name": "Ada"})  # error
+
+async def returning_keys() -> None:
+    deleted = await db.delete_from("person").returning("id").execute_take_first_or_throw()
+    deleted["first_name"]  # error
+    await db.delete_from("person").execute_take_first_or_throw()  # error
+
+class ExtraPerson(TypedDict):
+    first_name: str
+    status: Literal["active", "inactive"]
+    id: NotRequired[int]
+    last_name: NotRequired[str | None]
+    extra: str
+
+def insert_extra(row: ExtraPerson) -> None:
+    db.insert_into("person").values(row)  # error
+
+person.aggregate("sum", "first_name", "total")  # error
+person.aggregate("count", "missing", "n")  # error
+person.page("missing")  # error
+db.insert_into("person").values_many([{"status":"active"}])  # error
+db.insert_into("person").on_conflict("missing")  # error
+person.select("id").as_cte("people").where("first_name", "=", "Ada")  # error
+person.aggregate("count", "*", "n").as_subquery("counts").where("n", ">", "1")  # error

@@ -21,9 +21,9 @@ Additional driver targets:
 
 ## 3. SQL and typing — in progress
 
-- Extend CTE, aggregate, and DDL support.
-- Add schema builders for tables, columns, indexes, and constraints.
-- Add schema-specific typing for string-based writes.
+- Extend single-source CTEs to recursive queries and expand aggregate support.
+- Extend the SQLite table and index builders to other engines.
+- Extend precise write projections to multi-column lists.
 - Reduce exact `select` overhead on large schemas.
 
 Keep the existing chained query API and stock mypy/Pyright support.
@@ -33,11 +33,9 @@ Type generation stays in adjacent `.pyi` files, not runtime modules.
 
 Introspection already scaffolds Python schemas for PostgreSQL, MySQL, and SQLite.
 
-Still planned:
-
-- Ordered `up` and `down` migrations.
-- Migration history, locking, and rollback.
-- Dialect-aware transactions for schema changes.
+[SQLite migrations](advanced.md#manage-a-sqlite-schema) support ordered up and
+down steps, history checks, locking and transactional rollback. PostgreSQL and
+MySQL migration runners remain planned.
 
 `typgen --check` only checks stub freshness. It is not a database migration
 or live-schema drift check.

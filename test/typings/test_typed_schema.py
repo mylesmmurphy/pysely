@@ -316,6 +316,20 @@ def test_completes_columns_in_scope_only(server: LanguageServer) -> None:
     assert "toy.name" not in after
 
 
+@pytest.mark.parametrize("projection", ['select("")', 'select_as("", "alias")'])
+def test_completes_scoped_projections_after_left_join(
+    server: LanguageServer, projection: str
+) -> None:
+    labels = server.completions(
+        PREFIX
+        + 'joined = db.select_from("person")'
+        + '.left_join("pet", "person.id", "pet.owner_id")\n'
+        + f"joined.{projection}\n"
+    )
+    assert {"person.id", "pet.id", "pet.name", "first_name", "species"} <= labels
+    assert {"id", "name", "price", "toy.id", "toy.name"}.isdisjoint(labels)
+
+
 def test_completes_columns_inside_callbacks(server: LanguageServer) -> None:
     labels = server.completions(
         PREFIX + 'query = db.select_from("person")\n'
@@ -364,3 +378,24 @@ def test_value_completions_after_a_join_are_a_superset(
     # buckets in completion lists, even when that bucket's column type is Never.
     # The negative fixture verifies those suggestions are still rejected.
     assert "dog" in single
+
+
+def test_completes_write_tables_and_columns(server: LanguageServer) -> None:
+    tables = server.completions(PREFIX + 'db.insert_into("")\n')
+    assert {"person", "pet", "toy"} <= tables
+    for expression in (
+        'db.update_table("person").set({"": "Ada"})',
+        'db.update_table("person").where("", "=", 1)',
+        'db.delete_from("person").returning("")',
+    ):
+        columns = server.completions(PREFIX + expression + "\n")
+        assert {"id", "first_name", "status"} <= columns
+        assert "species" not in columns
+
+
+def test_insert_has_no_filters(tmp_path: Path) -> None:
+    target = tmp_path / "insert_filter.py"
+    source = PREFIX + 'db.insert_into("person").where("id", "=", 1)\n'
+    target.write_text(source)
+    for checker in (pyright, mypy):
+        assert set(checker(target)) == {len(source.splitlines())}

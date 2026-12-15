@@ -10,6 +10,7 @@ nav = [
   { "Home" = "index.md" },
   { "Getting started" = "getting-started.md" },
   { "Queries" = "queries.md" },
+  { "Advanced queries" = "advanced.md" },
   { "Schema and typing" = "typing.md" },
   { "Type generation" = "typgen.md" },
   { "Dialects" = "dialects.md" },

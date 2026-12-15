@@ -5,6 +5,10 @@ These examples use the [playground's person and pet schema](assets/examples/sche
 
 Run examples containing `await` inside an async function. Database tables must already exist.
 
+See also [aggregates, CTEs, pagination, upserts and migrations](advanced.md).
+
+[Open in Playground ↗](playground.md?example=select){ .md-button }
+
 ## Select columns
 
 ```python
@@ -167,8 +171,10 @@ Also available: `union_all`, `intersect`, and `except_`.
 
 ## Insert, update, and delete
 
-String-based writes work at runtime. Schema-specific static checking of write
-keys and values is not implemented yet.
+The generated stub checks table names, insert requirements, update keys, and
+values. Use [schema markers](typgen.md#declare-write-behavior) for defaults and
+computed columns. Use `where_ref("id", "=", "owner_id")` to compare two columns
+on the same table in an update or delete.
 
 ```python
 await (
@@ -190,21 +196,32 @@ await db.delete_from("person").where("id", "=", 1).execute()
 Supply all values required by your database unless it provides defaults.
 An update or delete without `where` affects every row.
 
+[Open in Playground ↗](playground.md?example=insert){ .md-button }
+
 ### Return inserted values
 
 ```python
 inserted = await (
     db.insert_into("person")
     .values({"first_name": "Ada", "status": "active"})
-    .returning(["id", "first_name"])
+    .returning("id")
+    .returning("first_name")
     .execute_take_first_or_throw()
 )
 ```
+
+Chain one literal column per call for precise key types. When you pass a list or several
+arguments, the checker validates names and widens values to `object`.
+Returned rows are dictionaries. With `returning()`, inserts, updates and deletes support
+`execute_take_first_or_throw()`, which raises `NoResultError` for zero rows.
+It still executes the entire statement.
 
 MySQL does not support `returning()` through this API.
 Without it, writes return affected-row metadata; inserts can also report an insert ID.
 
 ## Use a transaction
+
+[Open in Playground ↗](playground.md?example=transaction){ .md-button }
 
 ```python
 async with db.transaction() as tx:
@@ -228,7 +245,10 @@ async with db.connection() as connection_db:
     second = await connection_db.select_from("pet").select("name").execute()
 ```
 
-This reserves one connection for the block. It does not start a transaction.
+This reserves one connection for the block without starting a transaction.
+Use scoped clients and their builders inside the block. They expire on exit.
+Open scopes from the root client and close only the root client. Nested scopes
+on a scoped client are unsupported.
 
 <nav class="pysely-page-nav" aria-label="Page navigation" markdown="1">
 

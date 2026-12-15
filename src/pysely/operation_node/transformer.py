@@ -5,6 +5,7 @@ from dataclasses import replace
 from typing import cast
 
 from .nodes import (
+    AggregateNode,
     AliasNode,
     AndNode,
     BinaryOperationNode,
@@ -100,9 +101,15 @@ class OperationNodeTransformer:
             table=tuple(self._identifier(part) for part in node.table),
         )
 
+    def transform_AggregateNode(self, node: AggregateNode) -> OperationNode:
+        return replace(node, argument=self.transform(node.argument))
+
     def transform_SelectQueryNode(self, node: SelectQueryNode) -> OperationNode:
         return replace(
             node,
+            source_query=cast(SelectQueryNode, self.transform(node.source_query))
+            if node.source_query
+            else None,
             from_=tuple(self._table(table) for table in node.from_),
             selections=tuple(self.transform(item) for item in node.selections),
             where=self.transform(node.where) if node.where else None,
@@ -135,6 +142,8 @@ class OperationNodeTransformer:
         return replace(
             node,
             into=self._table(node.into),
+            conflict=self._optional_identifier(node.conflict),
+            conflict_updates=tuple(self._identifier(c) for c in node.conflict_updates),
             columns=tuple(self._identifier(column) for column in node.columns),
             values=tuple(
                 tuple(self.transform(value) for value in row) for row in node.values

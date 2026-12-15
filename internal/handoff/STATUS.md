@@ -52,7 +52,7 @@ Current stage: 3 - SQL surface
 
 ## Implemented but unverified
 
-- Exact delete-returning inference remains unimplemented. PyCharm and Pylance
+- PyCharm and Pylance
   UI behaviour are not verified (stock Pyright LSP is). PostgreSQL/MySQL
   introspection is exercised only against fixtures; SQLite is tested live.
 
@@ -61,15 +61,14 @@ Current stage: 3 - SQL surface
 - The public export and test-case inventory is in progress.
 - MSSQL and PGlite runtime drivers are deferred until the primary dialects meet
   production-readiness gates.
-- CTEs, aggregates, advanced expressions, DDL, and typed string writes remain
-  planned. Pyright analyses at most ~15k definitions per module (~80 tables);
-  mypy needs `# mypy: ignore-errors` on the generated module.
+- Recursive CTEs, advanced expressions and cross-dialect DDL remain planned.
+  Large schemas still need editor performance testing.
 
 ## Validation
 
 - `uv run ruff check .`: passed.
 - `uv run ruff format --check .`: passed.
-- Local `pytest -q`: 55 passed and 2 service-dependent skips; live SQLite ran.
+- Local `pytest -q`: 159 passed and 2 service-dependent skips; live SQLite ran.
 - PostgreSQL/MySQL live suites and required-service `--dialect` gates are wired in CI.
 - GitHub Actions run `34409360952`: PostgreSQL, MySQL, and all core matrix jobs passed.
 - `uv sync --locked --all-extras`: passed with asyncpg 0.31.0, asyncmy 0.2.14,
@@ -77,7 +76,7 @@ Current stage: 3 - SQL surface
 - `uv run mypy src/pysely test/fixtures/generated.py`: passed.
 - `uv run mypy --strict test/typings/portable.py`: passed.
 - `uv run pyright src/pysely test/typings/portable.py`: passed.
-- Pyright 1.1.413 language-server completion tests: passed.
+- Pyright 1.1.414 language-server completion tests: passed.
 - `uv run python scripts/check_parity.py`: passed.
 - `uv build --no-sources`: wheel and source distribution built successfully.
 - Clean virtual environment wheel install and import: passed.
@@ -89,7 +88,7 @@ Current stage: 3 - SQL surface
 
 ## Next session
 
-1. CTEs (runtime scope for `with_`), aggregates, and typed string writes.
-2. Schema builders and migrations.
+1. Extend derived queries to recursive CTEs and multi-source scopes.
+2. Extend SQLite schema builders and migrations to other databases.
 3. Verify Pylance and PyCharm UI behaviour on the generated module.
 4. Keep custom editor tooling, MSSQL, and PGlite runtime work deferred.
