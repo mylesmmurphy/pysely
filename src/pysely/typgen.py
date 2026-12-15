@@ -50,6 +50,8 @@ class Column:
     value: str
     """The annotation without ``None``: what comparisons bind."""
     nullable: bool
+    generated: bool = False
+    read_only: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -190,7 +192,17 @@ def parse_schema(source: str, *, filename: str = "tables.py") -> SchemaModel:
         and not (isinstance(node, ast.ImportFrom) and node.module == "__future__")
     )
     classes: dict[str, dict[str, ast.expr]] = {}
+    markers: dict[str, str] = {}
     for node in tree.body:
+        if isinstance(node, ast.ImportFrom) and node.module == "pysely":
+            for imported in node.names:
+                if imported.name in {"Generated", "GeneratedAlways"}:
+                    markers[imported.asname or imported.name] = imported.name
+        if isinstance(node, ast.Import):
+            for imported in node.names:
+                if imported.name == "pysely":
+                    for marker in ("Generated", "GeneratedAlways"):
+                        markers[f"{imported.asname or imported.name}.{marker}"] = marker
         if not isinstance(node, ast.ClassDef):
             continue
         fields: dict[str, ast.expr] = {}
@@ -230,9 +242,21 @@ def parse_schema(source: str, *, filename: str = "tables.py") -> SchemaModel:
             raise SchemaError(f"Table class {class_name} has no annotated columns")
         parsed: list[Column] = []
         for name, annotation in columns.items():
+            mode = None
+            if isinstance(annotation, ast.Subscript):
+                mode = markers.get(ast.unparse(annotation.value))
+                if mode:
+                    annotation = annotation.slice
             value, nullable = _strip_none(annotation)
             parsed.append(
-                Column(name, _annotation(annotation), _annotation(value), nullable)
+                Column(
+                    name,
+                    _annotation(annotation),
+                    _annotation(value),
+                    nullable,
+                    generated=mode is not None,
+                    read_only=mode == "GeneratedAlways",
+                )
             )
         tables.append(
             Table(
@@ -323,7 +347,6 @@ class _Renderer:
         self,
         tables: str = "TablesT",
         columns: str = "ColumnT",
-        null: str = "NullT",
         star: str = "StarT",
         fields: str = "*FieldsT",
         groups: list[str] | None = None,
@@ -331,12 +354,30 @@ class _Renderer:
         args = [
             tables,
             columns,
-            null,
             star,
             *(self.group_vars if groups is None else groups),
             fields,
         ]
         return f"DatabaseQuery[{', '.join(args)}]"
+
+    def aggregates(
+        self, query: Callable[[str], str], columns: str, groups: list[str]
+    ) -> None:
+        def emit(functions: str, refs: str, value: str) -> None:
+            self.overload(
+                "aggregate",
+                f"self, function: Literal[{functions}], column: {refs}, alias: AliasT",
+                query(f"Field[AliasT, {value}], *FieldsT"),
+            )
+
+        emit("'count'", f"{columns} | Literal['*']", "int")
+        for value, group in zip(self.values, groups, strict=True):
+            if group == "Never":
+                continue
+            emit("'min', 'max'", group, f"{value} | None")
+            if value in {"int", "float", "Decimal", "decimal.Decimal"}:
+                emit("'sum'", group, f"{value} | Decimal | None")
+                emit("'avg'", group, "float | Decimal | None")
 
     def ordering(self, query: Callable[[str], str], columns: str) -> None:
         self.overload(
@@ -360,17 +401,16 @@ class _Renderer:
             )
 
     def join_methods(self, *, single: bool = False) -> None:
-        tables, columns, null, star = (
-            ("TableT", "ScopeT", "Never", "Literal['']")
+        tables, columns, star = (
+            ("TableT", "ScopeT", "Literal['']")
             if single
-            else ("TablesT", "ColumnT", "NullT", "StarT")
+            else ("TablesT", "ColumnT", "StarT")
         )
         for kind in ("inner", "left", "right", "full"):
             for table in self.model.tables:
                 scope = f"{columns} | {table.scope_alias}"
-                nullable = (
-                    f"{null} | {table.token}" if kind in {"left", "full"} else null
-                )
+                # T | Never stays T. T | None marks an outer-joined source.
+                nullable = "None" if kind in {"left", "full"} else "Never"
                 marked = "Literal['*']" if kind in {"right", "full"} else star
                 groups = [
                     f"{old} | {new}"
@@ -382,70 +422,93 @@ class _Renderer:
                     f"{kind}_join",
                     f"self, table: {table.token}, left: {scope}, right: {scope}",
                     self.joined(
-                        f"{tables} | {table.token}",
+                        f"{tables} | _{table.alias}Source[{nullable}]",
                         scope,
-                        nullable,
                         marked,
                         groups=groups,
                     ),
                 )
+
+    def derived_query(self) -> None:
+        # Like ordering by a selected alias, match the field pack by position.
+        self.lines.append(
+            "class _Derived(FlatQuery[str, StarT, *FieldsT], Generic[StarT, *FieldsT]):"
+        )
+        for depth in range(1, ORDER_DEPTH + 1):
+            fields = ", ".join(
+                [*(f"Field[K{i}, V{i}]" for i in range(1, depth + 1)), "*RestT"]
+            )
+            receiver = f"_Derived[StarT, {fields}]"
+            for op, arg in (
+                (COMPARE, f"V{depth}"),
+                (NULL_TEST, "None"),
+                (COLLECTION, f"list[V{depth}] | tuple[V{depth}, ...]"),
+            ):
+                self.overload(
+                    "where",
+                    f"self: {receiver}, column: K{depth}, operator: {op}, value: {arg}",
+                    receiver,
+                )
+        self.lines.append(
+            "class _Projection(QueryCore[ColumnT, StarT, *FieldsT], "
+            "Generic[ColumnT, StarT, *FieldsT]):"
+        )
+        for method in ("as_cte", "as_subquery"):
+            self.lines.append(
+                f"    def {method}(self, name: str) -> _Derived[StarT, *FieldsT]: ..."
+            )
 
     def joined_query(self) -> None:
         groups = ", ".join(self.group_vars)
         builder = f"DatabaseExpressionBuilder[ColumnT, {groups}]"
         self.lines.append(
             f"class DatabaseQuery(_Predicates[{builder}, ColumnT, {groups}], "
-            "_QueryScope[TablesT, NullT], QueryCore[ColumnT, StarT, *FieldsT], "
-            f"Generic[TablesT, ColumnT, NullT, StarT, {groups}, *FieldsT]):"
+            "_QueryScope[TablesT], _Projection[ColumnT, StarT, *FieldsT], "
+            f"Generic[TablesT, ColumnT, StarT, {groups}, *FieldsT]):"
         )
+        # A distinct generic class for each table lets a checker match one source
+        # in the scope union. Its argument is Never for required sources and None
+        # for optional ones, so a single projection can return T | MaybeT.
+        # Use a fresh variable for the other sources and keep the original
+        # TablesT in the return type for subsequent selections and joins.
         for table in self.model.tables:
-            tables = f"TablesT | {table.token}"
+            tables = f"OtherSourcesT | _{table.alias}Source[MaybeT]"
             for column in table.columns:
-                # Already-nullable values need no outer-join-specific overload.
-                variants = [("NullT", column.annotation)]
-                if not column.nullable:
-                    variants.insert(
-                        0, (f"NullT | {table.token}", _nullable(column.value))
-                    )
-                for null, value in variants:
-                    # Scope-only receivers avoid mypy widening variadic field packs.
-                    self.overload(
-                        "select",
-                        f"self: _QueryScope[{tables}, {null}], "
-                        f"selections: {_literal(self.references(table, column))}",
-                        self.joined(
-                            tables=tables,
-                            null=null,
-                            fields=f"Field[Literal[{column.name!r}], {value}], "
-                            "*FieldsT",
-                        ),
-                    )
+                value = (
+                    column.annotation if column.nullable else f"{column.value} | MaybeT"
+                )
+                self.overload(
+                    "select",
+                    f"self: _QueryScope[{tables}], "
+                    f"selections: {_literal(self.references(table, column))}",
+                    self.joined(
+                        fields=f"Field[Literal[{column.name!r}], {value}], *FieldsT",
+                    ),
+                )
         self.overload(
             "select",
             "self, selections: ColumnT | Sequence[ColumnT]",
             self.joined(fields="Field[str, object], *FieldsT"),
         )
         for table in self.model.tables:
-            tables = f"TablesT | {table.token}"
+            tables = f"OtherSourcesT | _{table.alias}Source[MaybeT]"
             for (value, nullable), names in self.by_value(table).items():
-                variants = [("NullT", _nullable(value) if nullable else value)]
-                if not nullable:
-                    variants.insert(0, (f"NullT | {table.token}", _nullable(value)))
-                for null, read in variants:
-                    self.overload(
-                        "select_as",
-                        f"self: _QueryScope[{tables}, {null}], "
-                        f"source: {_literal(names)}, alias: AliasT",
-                        self.joined(
-                            tables=tables,
-                            null=null,
-                            fields=f"Field[AliasT, {read}], *FieldsT",
-                        ),
-                    )
+                read = _nullable(value) if nullable else f"{value} | MaybeT"
+                self.overload(
+                    "select_as",
+                    f"self: _QueryScope[{tables}], "
+                    f"source: {_literal(names)}, alias: AliasT",
+                    self.joined(
+                        fields=f"Field[AliasT, {read}], *FieldsT",
+                    ),
+                )
         self.overload(
             "select_as",
             "self, source: ColumnT, alias: str",
             self.joined(fields="Field[str, object], *FieldsT"),
+        )
+        self.aggregates(
+            lambda fields: self.joined(fields=fields), "ColumnT", self.group_vars
         )
         self.ordering(lambda fields: self.joined(fields=fields), "ColumnT")
         self.join_methods()
@@ -453,7 +516,7 @@ class _Renderer:
     def single_table_base(self) -> None:
         groups = ", ".join(self.group_vars)
         self.lines.append(
-            "class SingleTableQuery(QueryCore[ColumnsT, Literal[''], *FieldsT], "
+            "class SingleTableQuery(_Projection[ColumnsT, Literal[''], *FieldsT], "
             f"Generic[TableT, ColumnsT, ScopeT, {groups}, *FieldsT]):"
         )
         self.join_methods(single=True)
@@ -465,8 +528,8 @@ class _Renderer:
         builder = f"DatabaseExpressionBuilder[{columns}, {groups}]"
         self.lines.append(
             f"class {table.query_class}(_Predicates[{builder}, {columns}, {groups}], "
-            f"SingleTableQuery[{table.token}, {columns}, {table.scope_alias}, "
-            f"{scoped}, *FieldsT], "
+            f"SingleTableQuery[_{table.alias}Source[Never], {columns}, "
+            f"{table.scope_alias}, {scoped}, *FieldsT], "
             "Generic[*FieldsT,]):"
         )
 
@@ -500,14 +563,75 @@ class _Renderer:
             f"self, source: {columns}, alias: str",
             query("Field[str, object], *FieldsT"),
         )
+        self.aggregates(query, columns, self.groups(table, bare=True))
         self.ordering(query, columns)
+
+    def write_query(self, table: Table) -> None:
+        """Share each returning projection between all three write operations."""
+        alias = table.alias
+        columns = table.columns_alias
+        writable = [c for c in table.columns if not c.read_only]
+        for kind in ("Insert", "Update"):
+            name = f"{alias}{kind}"
+            if not writable and kind == "Update":
+                self.lines.append(f"{name}: TypeAlias = Never")
+                continue
+            total = ", total=False" if kind == "Update" else ""
+            self.lines.append(f"class {name}(TypedDict, closed=True{total}):")
+            if not writable:
+                self.lines.append("    ...")
+            for c in writable:
+                annotation = c.annotation
+                if kind == "Insert" and (c.generated or c.nullable):
+                    annotation = f"NotRequired[{annotation}]"
+                self.lines.append(f"    {c.name}: {annotation}")
+
+        update_keys = _literal([c.name for c in writable]) if writable else "Never"
+        query = f"_{alias}Write"
+        filtered = f"{query}[UpdateResult, *FieldsT] | {query}[DeleteResult, *FieldsT]"
+        groups = ", ".join(self.groups(table, bare=True))
+        self.lines += [
+            f"class {query}(_Write[_KindT, *FieldsT], Generic[_KindT, *FieldsT]):",
+            f"    def values(self: {query}[InsertResult, *FieldsT], "
+            f"values: {alias}Insert) -> {query}[InsertResult, *FieldsT]: ...",
+            f"    def values_many(self: {query}[InsertResult, *FieldsT], "
+            f"rows: Iterable[{alias}Insert]) -> {query}[InsertResult, *FieldsT]: ...",
+            f"    def on_conflict(self: {query}[InsertResult, *FieldsT], "
+            f"column: {_literal([c.name for c in table.columns])}, *, "
+            f"update: Sequence[{update_keys}] = ())"
+            f" -> {query}[InsertResult, *FieldsT]: ...",
+            f"    def set(self: {query}[UpdateResult, *FieldsT], "
+            f"values: {alias}Update) -> {query}[UpdateResult, *FieldsT]: ...",
+            f"    where: _WriteWhere[_KindT, {query}[_KindT, *FieldsT], "
+            f"{columns}, {groups}]",
+            f"    def where_ref(self: {filtered}, "
+            f"left: {columns} | OperationExpression, "
+            f"operator: ComparisonOperator, right: {columns} | OperationExpression) "
+            f"-> {query}[_KindT, *FieldsT]: ...",
+        ]
+        for c in table.columns:
+            names = _literal(self.references(table, c, bare=True))
+            self.overload(
+                "returning",
+                f"self, column: {names}, /",
+                f"{query}[_KindT, Field[Literal[{c.name!r}], {c.annotation}], "
+                "*FieldsT]",
+            )
+        item = (
+            f"{columns} | list[{columns}] | tuple[{columns}, ...] | OperationExpression"
+        )
+        self.overload(
+            "returning",
+            f"self, first: {item}, /, *rest: {item}",
+            f"{query}[_KindT, Field[str, object], *FieldsT]",
+        )
 
     def render(self) -> str:
         self.lines.extend(
             [
                 "from __future__ import annotations",
                 *self.model.imports,
-                "from collections.abc import Callable, Sequence",
+                "from collections.abc import Callable, Iterable, Sequence",
                 "from typing import Generic, Literal, LiteralString, Never, "
                 "TypeAlias, TypeVar, overload",
                 *self.model.body,
@@ -526,7 +650,13 @@ class _Renderer:
             "TableName: TypeAlias = "
             f"{_literal([t.attribute for t in self.model.tables])}"
         )
-        for name in ("TableT", "TablesT", "ColumnsT", "ColumnT", "ScopeT", "NullT"):
+        for name in ("TableT", "TablesT", "OtherSourcesT", "MaybeT"):
+            self.lines.append(f"{name} = TypeVar({name!r})")
+        # Distinct classes let both checkers infer MaybeT from just the named
+        # table, even when other members of the union have different nullability.
+        for table in self.model.tables:
+            self.lines.append(f"class _{table.alias}Source(Generic[MaybeT]): ...")
+        for name in ("ColumnsT", "ColumnT", "ScopeT"):
             self.lines.append(f"{name} = TypeVar({name!r}, bound=str)")
         self.lines.extend(
             [
@@ -541,10 +671,12 @@ class _Renderer:
                 *(f"V{i} = TypeVar('V{i}')" for i in range(1, ORDER_DEPTH + 1)),
             ]
         )
+        self.derived_query()
         self.joined_query()
         self.single_table_base()
         for table in self.model.tables:
             self.table_query(table)
+            self.write_query(table)
         return "\n".join(self.lines)
 
 
@@ -574,19 +706,24 @@ def _predicates(values: list[str]) -> str:
         *(f'{g} = TypeVar("{g}", bound=str)' for g in groups),
         'BuilderT = TypeVar("BuilderT")',
     ]
-    for builder in (True, False):
-        if builder:
-            lines.append(
-                "class DatabaseExpressionBuilder(ExpressionBuilder[ColumnT], "
-                f"Generic[ColumnT, {', '.join(groups)}]):"
-            )
+    for name, method, returns in (
+        ("DatabaseExpressionBuilder", "__call__", "Expression[bool]"),
+        ("_Predicates", "where", "Self"),
+        ("_WriteWhere", "__call__", "BuilderT"),
+    ):
+        parameters = ", ".join(["ColumnT", *groups])
+        receiver = "self"
+        if name == "_WriteWhere":
+            # Constrain the operation on the callable itself. Mypy does not
+            # enforce a constrained method TypeVar on a property getter.
+            bases = f"_Action[_KindT], Generic[_KindT, BuilderT, {parameters}]"
+            receiver = "self: _Action[UpdateResult] | _Action[DeleteResult]"
+        elif name == "DatabaseExpressionBuilder":
+            bases = f"ExpressionBuilder[ColumnT], Generic[{parameters}]"
         else:
-            lines.append(
-                f"class _Predicates(Generic[BuilderT, ColumnT, {', '.join(groups)}]):"
-            )
-        method, returns = (
-            ("__call__", "Expression[bool]") if builder else ("where", "Self")
-        )
+            bases = f"Generic[BuilderT, {parameters}]"
+        lines.append(f"class {name}({bases}):")
+        arg = "expression" if name == "_WriteWhere" else "column"
         for group, value in zip(groups, values, strict=True):
             shapes = [
                 (COMPARE, value),
@@ -597,15 +734,21 @@ def _predicates(values: list[str]) -> str:
             for operator, shape in shapes:
                 lines += [
                     "    @overload",
-                    f"    def {method}(self, column: {group}, "
+                    f"    def {method}({receiver}, {arg}: {group}, "
                     f"operator: {operator}, value: {shape}) -> {returns}: ...",
                 ]
         lines += [
             "    @overload",
-            f"    def {method}(self, column: ColumnT, "
+            f"    def {method}({receiver}, {arg}: ColumnT, "
             f"operator: {NULL_TEST}, value: None) -> {returns}: ...",
         ]
-        if not builder:
+        if name == "_WriteWhere":
+            lines += [
+                "    @overload",
+                f"    def __call__({receiver}, expression: Expression[bool]) "
+                "-> BuilderT: ...",
+            ]
+        if name == "_Predicates":
             lines += [
                 "    @overload",
                 "    def where(self, column: Callable[[BuilderT], "
@@ -614,6 +757,28 @@ def _predicates(values: list[str]) -> str:
                 "Expression[bool]]) -> Self: ...",
             ]
     return "\n".join(lines)
+
+
+_WRITE_BASE = """
+_KindT = TypeVar("_KindT")
+class _Action(Generic[_KindT]): ...
+class _Write(Generic[_KindT, *FieldsT]):
+    @overload
+    async def execute(self: _Write[_KindT]) -> _KindT: ...
+    @overload
+    async def execute(
+        self: _Write[_KindT, Field[K1, V1], *RestT],
+    ) -> list[RowMapping[Literal[""], Field[K1, V1], *RestT]]: ...
+    @overload
+    def compile(self: _Write[_KindT]) -> CompiledQuery[_KindT]: ...
+    @overload
+    def compile(
+        self: _Write[_KindT, Field[K1, V1], *RestT],
+    ) -> CompiledQuery[list[RowMapping[Literal[""], Field[K1, V1], *RestT]]]: ...
+    async def execute_take_first_or_throw(
+        self: _Write[_KindT, Field[K1, V1], *RestT],
+    ) -> RowMapping[Literal[""], Field[K1, V1], *RestT]: ...
+"""
 
 
 def generate_stub(source: str, *, source_name: str = "dbschema.py") -> str:
@@ -650,16 +815,35 @@ def generate_stub(source: str, *, source_name: str = "dbschema.py") -> str:
     values = list(dict.fromkeys(c.value for t in model.tables for c in t.columns))
     generated_names = {
         "Field",
+        "_Projection",
+        "_Derived",
+        "FlatQuery",
         "QueryCore",
         "SchemaClient",
         "_QueryScope",
         "_Predicates",
+        "_Write",
+        "_WriteWhere",
+        "_KindT",
+        "_Action",
+        "RowMapping",
+        "InsertResult",
+        "UpdateResult",
+        "DeleteResult",
+        "CompiledQuery",
+        "NotRequired",
+        "TypedDict",
+        *(f"{t.alias}Insert" for t in model.tables),
+        *(f"{t.alias}Update" for t in model.tables),
+        *(f"_{t.alias}Write" for t in model.tables),
         "TableT",
         "TablesT",
         "ColumnsT",
         "ColumnT",
         "ScopeT",
-        "NullT",
+        "MaybeT",
+        "OtherSourcesT",
+        *(f"_{t.alias}Source" for t in model.tables),
         "FieldsT",
         "StarT",
         "AliasT",
@@ -683,42 +867,47 @@ def generate_stub(source: str, *, source_name: str = "dbschema.py") -> str:
     tree = ast.parse(_Renderer(model, values).render())
     nodes: list[ast.stmt] = []
     for node in tree.body:
-        if (
-            (isinstance(node, ast.ClassDef) and node.name == model.database)
-            or (
-                isinstance(node, ast.Assign)
-                and any(
-                    isinstance(t, ast.Name) and t.id == "schema" for t in node.targets
-                )
-            )
-            or (isinstance(node, ast.ImportFrom) and node.module == "pysely")
+        if (isinstance(node, ast.ClassDef) and node.name == model.database) or (
+            isinstance(node, ast.Assign)
+            and any(isinstance(t, ast.Name) and t.id == "schema" for t in node.targets)
         ):
             continue
         if not isinstance(node, ast.Expr):
             nodes.append(node)
     extra = ast.parse(
-        "from typing import Self, TypeVarTuple\n"
+        "from decimal import Decimal\n"
+        "from typing import Self, TypeVarTuple, NotRequired, TypedDict\n"
         "from pysely import Dialect, Expression, ExpressionBuilder, "
         "OrderDirection, QueryPlugin, SchemaDefinition\n"
-        "from pysely.flat_row import Field\n"
-        "from pysely.schema_definition import QueryCore, SchemaClient\n"
-        "class _QueryScope(Generic[TablesT, NullT]): ...\n" + _predicates(values)
+        "from pysely import CompiledQuery, InsertResult, UpdateResult, DeleteResult\n"
+        "from pysely.expression import ComparisonOperator, OperationExpression\n"
+        "from pysely.flat_row import Field, RowMapping\n"
+        "from pysely.schema_definition import FlatQuery, QueryCore, SchemaClient\n"
+        "class _QueryScope(Generic[TablesT]): ...\n" + _WRITE_BASE + _predicates(values)
     ).body
     # Insert shared types before query subclasses, after aliases/TypeVars.
     index = next(
         i
         for i, n in enumerate(nodes)
-        if isinstance(n, ast.ClassDef) and n.name == "DatabaseQuery"
+        if isinstance(n, ast.ClassDef) and n.name == "_Derived"
     )
     nodes[index:index] = extra
     tail = ["class DatabaseClient(SchemaClient):"]
-    for table in model.tables:
-        if len(model.tables) > 1:
-            tail.append("    @overload")
-        tail.append(
-            f"    def select_from(self, table: {table.token}) "
-            f"-> {table.query_class}[()]: ..."
-        )
+    for operation, kind in (
+        ("select_from", None),
+        ("insert_into", "InsertResult"),
+        ("update_table", "UpdateResult"),
+        ("delete_from", "DeleteResult"),
+    ):
+        for table in model.tables:
+            if len(model.tables) > 1:
+                tail.append("    @overload")
+            result = (
+                f"_{table.alias}Write[{kind}]" if kind else f"{table.query_class}[()]"
+            )
+            tail.append(
+                f"    def {operation}(self, table: {table.token}) -> {result}: ..."
+            )
     tail += [
         f"class {model.database}(SchemaDefinition):",
         *(f"    {t.attribute}: {t.class_name}" for t in model.tables),
@@ -756,7 +945,11 @@ def generate_stub(source: str, *, source_name: str = "dbschema.py") -> str:
     }
     for node in imports:
         if isinstance(node, ast.ImportFrom) and node.module == "typing":
-            node.names = [n for n in node.names if n.name != "Any" or "Any" in used]
+            node.names = [
+                n
+                for n in node.names
+                if n.name not in {"Any", "TypedDict", "NotRequired"} or n.name in used
+            ]
     module = ast.fix_missing_locations(
         ast.Module(body=imports + declarations, type_ignores=[])
     )
@@ -772,7 +965,9 @@ def generate_stub(source: str, *, source_name: str = "dbschema.py") -> str:
                 method.decorator_list = [
                     d for d in method.decorator_list if ast.unparse(d) != "overload"
                 ]
-    definitions = sum(isinstance(n, ast.FunctionDef) for n in ast.walk(module))
+    definitions = sum(
+        isinstance(n, ast.FunctionDef | ast.AsyncFunctionDef) for n in ast.walk(module)
+    )
     if definitions > PYRIGHT_DEFINITION_CEILING:
         raise SchemaError(
             f"Stub needs {definitions} definitions, exceeding the checker budget"

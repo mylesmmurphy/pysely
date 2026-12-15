@@ -6,7 +6,7 @@ from typing import Generic, TypeVar, overload
 
 from pysely.catalog import Table
 from pysely.dialect import Dialect
-from pysely.driver import DatabaseConnection
+from pysely.errors import PyselyError
 from pysely.query_builder import (
     DeleteQueryBuilder,
     DeleteResult,
@@ -159,27 +159,38 @@ class Pysely(Generic[DatabaseT]):
         await self._executor.destroy()
 
 
-class TransactionContext(Generic[DatabaseT]):
+class ConnectionContext(Generic[DatabaseT]):
+    _transaction = False
+
     def __init__(self, executor: QueryExecutor, schema: Schema | None = None) -> None:
         self._executor = executor
         self._schema = schema
-        self._connection: DatabaseConnection | None = None
+        self._scoped: QueryExecutor | None = None
+        self._entered = False
 
     async def __aenter__(self) -> Pysely[DatabaseT]:
+        self._executor.require_root()
+        if self._entered:
+            raise PyselyError("This connection scope is already active")
         driver = self._executor.driver
         if driver is None:
-            raise RuntimeError("Transactions require a configured driver")
-        await driver.init()
-        connection = await driver.acquire_connection()
+            kind = "Transactions" if self._transaction else "Connection scopes"
+            raise RuntimeError(f"{kind} require a configured driver")
+        self._entered = True
         try:
-            await connection.begin()
+            await driver.init()
+            connection = await driver.acquire_connection()
+            try:
+                if self._transaction:
+                    await connection.begin()
+                self._scoped = self._executor.with_connection(connection)
+                return Pysely[DatabaseT].from_executor(self._scoped, self._schema)
+            except BaseException:
+                await driver.release_connection(connection)
+                raise
         except BaseException:
-            await driver.release_connection(connection)
+            self._entered = False
             raise
-        self._connection = connection
-        return Pysely[DatabaseT].from_executor(
-            self._executor.with_connection(connection), self._schema
-        )
 
     async def __aexit__(
         self,
@@ -188,48 +199,31 @@ class TransactionContext(Generic[DatabaseT]):
         traceback: TracebackType | None,
     ) -> None:
         driver = self._executor.driver
-        connection = self._connection
-        if driver is None or connection is None:
+        scoped = self._scoped
+        if driver is None or scoped is None or scoped.connection is None:
             return
+        connection = scoped.connection
         try:
-            if exc_type is None:
-                try:
+            try:
+                await scoped.close_scope()
+                if self._transaction and exc_type is None:
                     await connection.commit()
-                except BaseException:
+            except BaseException:
+                if self._transaction:
                     await connection.rollback()
-                    raise
-            else:
+                raise
+            if self._transaction and exc_type is not None:
                 await connection.rollback()
         finally:
-            await driver.release_connection(connection)
-            self._connection = None
+            try:
+                await driver.release_connection(connection)
+            finally:
+                self._scoped = None
+                self._entered = False
 
 
-class ConnectionContext(Generic[DatabaseT]):
-    def __init__(self, executor: QueryExecutor, schema: Schema | None = None) -> None:
-        self._executor = executor
-        self._schema = schema
-        self._connection: DatabaseConnection | None = None
-
-    async def __aenter__(self) -> Pysely[DatabaseT]:
-        driver = self._executor.driver
-        if driver is None:
-            raise RuntimeError("Connection scopes require a configured driver")
-        await driver.init()
-        self._connection = await driver.acquire_connection()
-        return Pysely[DatabaseT].from_executor(
-            self._executor.with_connection(self._connection), self._schema
-        )
-
-    async def __aexit__(self, *exc_info: object) -> None:
-        driver = self._executor.driver
-        connection = self._connection
-        if driver is None or connection is None:
-            return
-        try:
-            await driver.release_connection(connection)
-        finally:
-            self._connection = None
+class TransactionContext(ConnectionContext[DatabaseT]):
+    _transaction = True
 
 
 def Database(

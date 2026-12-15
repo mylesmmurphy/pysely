@@ -2,6 +2,7 @@ import { readFileSync, readdirSync, statSync, mkdirSync, writeFileSync } from "n
 import { dirname, join, relative, resolve, sep } from "node:path";
 import { fileURLToPath } from "node:url";
 import { createHash } from "node:crypto";
+import { parse } from "smol-toml";
 import { zipSync } from "fflate";
 
 const here = dirname(fileURLToPath(import.meta.url));
@@ -55,7 +56,7 @@ const userFiles = {
   "workspace/playground/__init__.pyi": readFileSync(join(root, "playground/__init__.pyi"), "utf8"),
 };
 const manifest = {
-  pyselyVersion: "0.1.0.dev0",
+  pyselyVersion: parse(readFileSync(join(root, "pyproject.toml"), "utf8")).project.version,
   pyrightVersion: "1.1.413",
   pythonVersion: "3.11",
   pyodidePythonVersion: "3.14",

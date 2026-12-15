@@ -28,6 +28,8 @@ person_id = row["id"]  # int
 Use one `select` call per column. With `select(["id", "first_name"])`,
 column names are checked, but result values are typed as `object`.
 
+[Try an invalid filter in the playground ↗](playground.md?example=error){ .md-button }
+
 ## Column names and scope
 
 A column is “in scope” if its table is part of the query.
@@ -81,9 +83,11 @@ static alias inference alone does not guarantee a valid SQL result.
 
 | Feature | Boundary |
 | --- | --- |
-| String-based writes | No schema-specific static checking of keys or values yet |
+| String-based writes | Table-specific insert and partial update keys and values, including defaults and computed columns |
+| Write results | Metadata without `returning`, precise dictionary keys with chained single-column `returning` calls |
 | Table aliases, such as `"person as p"` | Runtime only |
-| CTEs and aggregates | Not part of the complete typed string API yet |
+| Aggregates | Typed count, sum, average, minimum and maximum with literal aliases |
+| CTEs and subqueries | Single derived source with typed result keys. Outer comparisons check the 8 most recent projected fields |
 | Selected aliases in `order_by` | The 8 most recent selected fields |
 | `select_from(table)` with `table: str` | Rejected by the generated interface |
 | PyCharm | Not verified |
@@ -140,28 +144,23 @@ Do not instantiate generated query classes or use them with `isinstance`.
 
 The stub can still be large. That costs editor and type-checker time, not runtime imports.
 
-Local measurements from September 12, 2026: 20 tables, 333 columns, five edit rounds.
+Local comparison against `b36e1e1` on macOS ARM with Python 3.11.4,
+mypy 2.4.1 and Pyright 1.1.414. Each run used one cold check and five
+warm completion rounds. The updated stubs include write and aggregate typing.
 
-| Measurement | Result |
-| --- | --- |
-| Stub size | 557,334 bytes; 581,860 before this optimization pass |
-| Generation time | 1.55 seconds |
-| Median single-table select completion | 75 ms |
-| Median select completion, two / three tables | 593 / 962 ms |
-| Cold Pyright / mypy checks | 3.60 / 45.12 seconds |
-| Warm mypy check | 0.24 seconds |
+| Tables | Stub bytes before → after | Cold mypy | Median three-table completion |
+| --- | --- | --- | --- |
+| 20 (333 columns) | 557,334 → 619,240 | 8.48 → 2.44 s | 222 → 135 ms |
+| 40 (673 columns) | 1,114,525 → 1,222,552 | 32.70 → 6.85 s | 469 → 243 ms |
 
-These are local results, not latency guarantees. Exact `select` still needs
-column-specific overloads and remains the main scaling bottleneck.
+These timings vary by machine and workload. Joined projections now use one
+signature per column. Table-specific source types carry the extra nullability
+from a left join.
 
-Shared predicate generics reduce duplication. Flat field packs replace nested
-result types. Already-nullable columns now avoid redundant overloads, and the
-generator emits stub signatures directly. Exact projections still need per-column work.
-
-Reproduce the benchmark:
+Reproduce the benchmark with the same script on both revisions.
 
 ```bash
-uv run python scripts/benchmark_typing.py --tables 20 --rounds 5
+uv run python scripts/benchmark_typing.py --tables 20 40 --rounds 5
 ```
 
 See [the design decision](adr/0007-type-only-typgen.md) for implementation details.

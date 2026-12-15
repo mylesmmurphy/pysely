@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping, Sequence
 from dataclasses import dataclass, replace
 from typing import Generic, TypeVar, cast, overload
 from uuid import uuid4
@@ -11,10 +11,10 @@ from pysely.expression import (
     ComparisonOperator,
     Expression,
     OperationExpression,
-    compare_references,
 )
 from pysely.operation_node import (
     AndNode,
+    BinaryOperationNode,
     DeleteQueryNode,
     IdentifierNode,
     InsertQueryNode,
@@ -60,10 +60,14 @@ class InsertQueryBuilder(Generic[InputT, ResultT]):
     _scope: dict[str, str] | None = None
     _table_name: str | None = None
 
-    def values(
-        self, values: InputT | Mapping[str, object]
-    ) -> InsertQueryBuilder[InputT, ResultT]:
-        row = _mapping(values)
+    def values(self, values: InputT) -> InsertQueryBuilder[InputT, ResultT]:
+        row = _mapping(values, allow_empty=True)
+        if not row:
+            if self._node.values or self._node.conflict:
+                raise InvalidQueryError("Default rows must be inserted separately")
+            return replace(self, _node=replace(self._node, values=((),)))
+        if self._node.values == ((),):
+            raise InvalidQueryError("Default rows must be inserted separately")
         if self._schema is not None and self._table_name is not None:
             self._schema.validate_values(self._table_name, row)
         if self._node.columns:
@@ -83,6 +87,44 @@ class InsertQueryBuilder(Generic[InputT, ResultT]):
             values=(*self._node.values, value_nodes),
         )
         return replace(self, _node=node)
+
+    def values_many(
+        self, rows: Iterable[InputT]
+    ) -> InsertQueryBuilder[InputT, ResultT]:
+        iterator = iter(rows)
+        try:
+            first = self.values(next(iterator))
+        except StopIteration as error:
+            raise InvalidQueryError("At least one row is required") from error
+        names = tuple(c.name for c in first._node.columns)
+        batch = list(first._node.values)
+        for item in iterator:
+            row = _mapping(item)
+            if not names or set(row) != set(names):
+                raise InvalidQueryError(
+                    "bulk insert rows must contain the same columns"
+                )
+            batch.append(tuple(ValueNode(row[name]) for name in names))
+        return replace(first, _node=replace(first._node, values=tuple(batch)))
+
+    def on_conflict(
+        self, column: str, *, update: Sequence[str] = ()
+    ) -> InsertQueryBuilder[InputT, ResultT]:
+        if not self._schema or not self._table_name:
+            raise InvalidQueryError("on_conflict requires a schema")
+        if isinstance(update, str) or len(set(update)) != len(update):
+            raise InvalidQueryError("Use a sequence of distinct update columns")
+        if column not in self._schema.tables[self._table_name]:
+            raise InvalidQueryError(f"Unknown conflict column: {column}")
+        self._schema.validate_values(self._table_name, dict.fromkeys(update))
+        return replace(
+            self,
+            _node=replace(
+                self._node,
+                conflict=IdentifierNode(column),
+                conflict_updates=tuple(IdentifierNode(c) for c in update),
+            ),
+        )
 
     def returning(
         self,
@@ -113,16 +155,7 @@ class InsertQueryBuilder(Generic[InputT, ResultT]):
         return cast(ResultT, InsertResult(result.affected_rows, result.insert_id))
 
     async def execute_take_first_or_throw(self) -> dict[str, object]:
-        rows = await self._execute_returning()
-        if not rows:
-            raise NoResultError("Query returned no rows")
-        return rows[0]
-
-    async def _execute_returning(self) -> list[dict[str, object]]:
-        if not self._node.returning:
-            raise InvalidQueryError("returning() is required")
-        result = await self._executor.execute_query(self._node, self._query_id)
-        return list(result.rows)
+        return await _first_returning(self._node, self._executor, self._query_id)
 
 
 @dataclass(frozen=True, slots=True)
@@ -134,9 +167,7 @@ class UpdateQueryBuilder(Generic[InputT, ResultT]):
     _scope: dict[str, str] | None = None
     _table_name: str | None = None
 
-    def set(
-        self, values: InputT | Mapping[str, object]
-    ) -> UpdateQueryBuilder[InputT, ResultT]:
+    def set(self, values: InputT) -> UpdateQueryBuilder[InputT, ResultT]:
         row = _mapping(values)
         if self._schema is not None and self._table_name is not None:
             self._schema.validate_values(self._table_name, row)
@@ -174,11 +205,19 @@ class UpdateQueryBuilder(Generic[InputT, ResultT]):
 
     def where_ref(
         self,
-        left: OperationExpression,
+        left: OperationExpression | str,
         operator: ComparisonOperator,
-        right: OperationExpression,
+        right: OperationExpression | str,
     ) -> UpdateQueryBuilder[InputT, ResultT]:
-        return self.where(compare_references(left, operator, right))
+        return self.where(
+            Expression(
+                BinaryOperationNode(
+                    _reference(left, self._schema, self._scope),
+                    operator,
+                    _reference(right, self._schema, self._scope),
+                )
+            )
+        )
 
     def returning(
         self,
@@ -211,6 +250,9 @@ class UpdateQueryBuilder(Generic[InputT, ResultT]):
             UpdateResult(result.affected_rows, result.changed_rows),
         )
 
+    async def execute_take_first_or_throw(self) -> dict[str, object]:
+        return await _first_returning(self._node, self._executor, self._query_id)
+
 
 @dataclass(frozen=True, slots=True)
 class DeleteQueryBuilder(Generic[ResultT]):
@@ -241,11 +283,19 @@ class DeleteQueryBuilder(Generic[ResultT]):
 
     def where_ref(
         self,
-        left: OperationExpression,
+        left: OperationExpression | str,
         operator: ComparisonOperator,
-        right: OperationExpression,
+        right: OperationExpression | str,
     ) -> DeleteQueryBuilder[ResultT]:
-        return self.where(compare_references(left, operator, right))
+        return self.where(
+            Expression(
+                BinaryOperationNode(
+                    _reference(left, self._schema, self._scope),
+                    operator,
+                    _reference(right, self._schema, self._scope),
+                )
+            )
+        )
 
     def returning(
         self,
@@ -274,6 +324,22 @@ class DeleteQueryBuilder(Generic[ResultT]):
         if self._node.returning:
             return cast(ResultT, list(result.rows))
         return cast(ResultT, DeleteResult(result.affected_rows))
+
+    async def execute_take_first_or_throw(self) -> dict[str, object]:
+        return await _first_returning(self._node, self._executor, self._query_id)
+
+
+async def _first_returning(
+    node: InsertQueryNode | UpdateQueryNode | DeleteQueryNode,
+    executor: QueryExecutor,
+    query_id: str,
+) -> dict[str, object]:
+    if not node.returning:
+        raise InvalidQueryError("returning() is required")
+    result = await executor.execute_query(node, query_id)
+    if not result.rows:
+        raise NoResultError("Query returned no rows")
+    return result.rows[0]
 
 
 def create_insert_builder(
@@ -345,11 +411,11 @@ def create_schema_delete_builder(
     )
 
 
-def _mapping(value: object) -> Mapping[str, object]:
+def _mapping(value: object, *, allow_empty: bool = False) -> Mapping[str, object]:
     if not isinstance(value, Mapping):
         raise TypeError("write values must be a mapping")
     mapping = cast(Mapping[object, object], value)
-    if not mapping:
+    if not mapping and not allow_empty:
         raise InvalidQueryError("write values cannot be empty")
     if not all(isinstance(key, str) for key in mapping):
         raise TypeError("write value keys must be strings")
@@ -358,6 +424,18 @@ def _mapping(value: object) -> Mapping[str, object]:
 
 def _where(current: OperationNode | None, expression: OperationNode) -> OperationNode:
     return AndNode((current, expression)) if current else expression
+
+
+def _reference(
+    column: str | OperationExpression,
+    schema: Schema | None,
+    scope: dict[str, str] | None,
+) -> OperationNode:
+    if not isinstance(column, str):
+        return column.node
+    if schema is None or scope is None:
+        raise TypeError("string references require a schema-backed write builder")
+    return schema.reference(scope, column)
 
 
 def _predicate(
@@ -391,4 +469,6 @@ def _returning_nodes(
                 nodes.append(schema.selection(scope, item))
             else:
                 nodes.append(item.node)
+    if not nodes:
+        raise InvalidQueryError("returning() requires at least one field")
     return tuple(nodes)

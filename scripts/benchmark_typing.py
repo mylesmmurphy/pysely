@@ -1,6 +1,6 @@
 """Measure how generated modules scale for the checkers and the editor.
 
-Builds synthetic schemas (shared column names, 10-30 columns per table),
+Builds synthetic schemas (shared column names, 10, 17 or 24 columns per table),
 generates them with the real generator, and records generated size,
 generation time, cold and warm checker time, Pyright RSS, and warm completion
 latency from the stock Pyright language server.
@@ -12,6 +12,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import math
 import platform
 import resource
 import select
@@ -51,7 +52,7 @@ def synthetic_schema(tables: int) -> str:
         "",
     ]
     for index in range(tables):
-        columns = 10 + (index * 7) % 21  # 10..30
+        columns = 10 + (index * 7) % 21  # 10, 17, 24
         lines.append(f"class Table{index}:")
         for column in range(columns):
             if column < len(SHARED):
@@ -89,7 +90,7 @@ def queries(tables: int) -> dict[str, str]:
         'q = db.select_from("t0").inner_join("t1", "t1.owner_id", "t0.id")'
         f'.left_join("t{last}", "t{last}.owner_id", "t1.id")'
         '.where("t1.status", "=", "live").where("t0.owner_id", "=", 1)'
-        '.select("t0.name").select("t1.field_8").select("")\n'
+        '.select("t0.id").select("t1.field_8").select("")\n'
     )
     return {"single": single, "join2": joined, "join3": three}
 
@@ -313,7 +314,7 @@ def benchmark(tables: int, rounds: int) -> dict[str, Any]:
         result["completion_ms"] = {
             name: {
                 "p50": round(statistics.median(values)),
-                "p95": round(sorted(values)[max(0, int(len(values) * 0.95) - 1)]),
+                "p95": round(sorted(values)[max(0, math.ceil(len(values) * 0.95) - 1)]),
                 "items": counts[name],
             }
             for name, values in latencies.items()

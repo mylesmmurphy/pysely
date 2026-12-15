@@ -1,6 +1,8 @@
 from __future__ import annotations
 
 import hashlib
+import json
+import tomllib
 from pathlib import Path
 
 ROOT = Path(__file__).resolve().parents[1]
@@ -26,6 +28,11 @@ def fingerprint(
 
 
 def main() -> None:
+    version = tomllib.loads((ROOT / "pyproject.toml").read_text())["project"]["version"]
+    wheel = f"pysely-{version}-py3-none-any.whl"
+    if not (SITE / "wheels" / wheel).is_file():
+        raise FileNotFoundError(f"Build the documentation wheel first: {wheel}")
+    (SITE / "wheels/current.json").write_text(json.dumps({"wheel": wheel}))
     playground_dependencies = [
         SITE / "assets/playground-worker.js",
         SITE / "assets/playground.py",

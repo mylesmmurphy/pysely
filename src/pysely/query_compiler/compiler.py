@@ -6,6 +6,7 @@ from typing import Generic, TypeVar
 
 from pysely.errors import InvalidQueryError, UnsupportedFeatureError
 from pysely.operation_node import (
+    AggregateNode,
     AliasNode,
     AndNode,
     BinaryOperationNode,
@@ -41,6 +42,8 @@ class BindingProfile:
     supports_full_join: bool = True
     limit_style: str = "limit"
     """``limit``: ``limit n offset m``; ``fetch``: ``offset m rows fetch next``."""
+    offset_only_limit: int | None = None
+    """Dialect's unlimited row count when OFFSET requires a LIMIT."""
 
     def bind(self, position: int) -> str:
         return self.placeholder.format(position=position)
@@ -96,8 +99,19 @@ class QueryCompiler:
         if not node.selections:
             raise InvalidQueryError("select() or select_all() is required")
 
-        sql = "select " + ", ".join(self._compile(item) for item in node.selections)
-        if node.from_:
+        prefix = ""
+        if node.source_query and node.source_cte:
+            name = self._compile(node.from_[0])
+            prefix = f"with {name} as ({self._compile_select(node.source_query)}) "
+        sql = (
+            prefix
+            + "select "
+            + ", ".join(self._compile(item) for item in node.selections)
+        )
+        if node.source_query and not node.source_cte:
+            name = self._compile(node.from_[0])
+            sql += f" from ({self._compile_select(node.source_query)}) as {name}"
+        elif node.from_:
             sql += " from " + ", ".join(self._compile(table) for table in node.from_)
         for join in node.joins:
             if join.kind == "right" and not self.profile.supports_right_join:
@@ -118,8 +132,34 @@ class QueryCompiler:
             sql += " group by " + ", ".join(self._compile(e) for e in node.group_by)
         if node.having:
             sql += " having " + self._compile(node.having)
-        for operation in node.set_operations:
-            sql += f" {operation.operator} {self._compile_select(operation.query)}"
+        for index, operation in enumerate(node.set_operations):
+            # INTERSECT binds more tightly than UNION and EXCEPT on some engines.
+            # Keep chained operations left-associative across dialects.
+            if (
+                index
+                and operation.operator == "intersect"
+                and (node.set_operations[index - 1].operator != "intersect")
+            ):
+                sql = self._set_operand(sql)
+            branch = operation.query
+            right = self._compile_select(branch)
+            if (
+                branch.source_cte
+                or branch.order_by
+                or branch.limit is not None
+                or branch.offset is not None
+                or branch.set_operations
+            ):
+                if (
+                    self.profile.limit_style == "fetch"
+                    and branch.order_by
+                    and branch.limit is None
+                    and branch.offset is None
+                ):
+                    # SQL Server requires OFFSET for ordering in a derived table.
+                    right += " offset 0 rows"
+                right = self._set_operand(right)
+            sql += f" {operation.operator} {right}"
         if node.order_by:
             sql += " order by " + ", ".join(
                 f"{self._compile(item.expression)} {item.direction}"
@@ -127,6 +167,10 @@ class QueryCompiler:
             )
         sql += self._limit_clause(node)
         return sql
+
+    def _set_operand(self, sql: str) -> str:
+        # SQLite does not allow a parenthesized SELECT as a compound operand.
+        return f"select * from ({sql}) as {self._quote('_pysely_set')}"
 
     def _limit_clause(self, node: SelectQueryNode) -> str:
         if node.limit is None and node.offset is None:
@@ -143,6 +187,8 @@ class QueryCompiler:
         sql = ""
         if node.limit is not None:
             sql += f" limit {self._bind(node.limit)}"
+        elif self.profile.offset_only_limit is not None:
+            sql += f" limit {self.profile.offset_only_limit}"
         if node.offset is not None:
             sql += f" offset {self._bind(node.offset)}"
         return sql
@@ -152,6 +198,15 @@ class QueryCompiler:
         return self.profile.bind(len(self._parameters))
 
     def _compile_insert(self, node: InsertQueryNode) -> str:
+        if node.values == ((),) and not node.columns and node.conflict is None:
+            sql = f"insert into {self._compile(node.into)}"
+            sql += self._output_clause(node.returning, "inserted")
+            sql += (
+                " () values ()"
+                if self.profile.name.startswith("mysql")
+                else " default values"
+            )
+            return sql + self._returning_clause(node.returning)
         if not node.columns or not node.values:
             raise InvalidQueryError("insert values are required")
         if any(len(row) != len(node.columns) for row in node.values):
@@ -165,6 +220,24 @@ class QueryCompiler:
         sql = f"insert into {self._compile(node.into)} ({columns})"
         sql += self._output_clause(node.returning, "inserted")
         sql += f" values {values}"
+        if node.conflict:
+            if not self.profile.name.startswith(("sqlite", "postgres", "pglite")):
+                raise UnsupportedFeatureError(
+                    "Targeted ON CONFLICT requires SQLite or PostgreSQL"
+                )
+            sql += f" on conflict ({self._compile(node.conflict)}) do "
+            if node.conflict_updates:
+                updates: list[str] = []
+                for column in node.conflict_updates:
+                    if column not in node.columns:
+                        raise InvalidQueryError(
+                            "Conflict updates must reference inserted columns"
+                        )
+                    name = self._compile(column)
+                    updates.append(f"{name} = excluded.{name}")
+                sql += "update set " + ", ".join(updates)
+            else:
+                sql += "nothing"
         return sql + self._returning_clause(node.returning)
 
     def _compile_update(self, node: UpdateQueryNode) -> str:
@@ -226,6 +299,10 @@ class QueryCompiler:
         return self._compile(node)
 
     def _compile(self, node: OperationNode) -> str:
+        if isinstance(node, AggregateNode):
+            if node.function not in {"count", "min", "max", "sum", "avg"}:
+                raise InvalidQueryError("Invalid aggregate")
+            return f"{node.function}({self._compile(node.argument)})"
         if isinstance(node, IdentifierNode):
             return self._quote(node.name)
         if isinstance(node, TableNode):

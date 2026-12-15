@@ -24,3 +24,59 @@
   .pysely-page-nav > p { align-items: stretch; flex-direction: column; }
   .pysely-page-nav .md-button:last-child { margin-left: 0; }
 }
+
+:root, [data-md-color-scheme="default"] { --py-accent: #006d60; --py-soft: #e6f6ef; --py-ink: #152937; --md-typeset-a-color: #006d60; --md-accent-fg-color: #007966; }
+[data-md-color-scheme="slate"] { --py-accent:#73e4c4; --py-soft:#183b38; --py-ink:#ecf6f3; --md-typeset-a-color:#73e4c4; --md-accent-fg-color:#73e4c4; }
+.md-header { background: #102631; color: #f6faf9; }
+.md-typeset h1,.md-typeset h2,.md-typeset h3 { letter-spacing: -.03em; color:var(--py-ink); }
+.md-typeset h1 { font-weight:680; }
+.md-typeset .md-button.md-button--primary { background:var(--py-accent); color:var(--md-default-bg-color); border-color:var(--py-accent); }
+body:has(.py-home) .md-content__inner { max-width: 55rem; margin:0 auto; padding:0 1rem 2rem; }
+body:has(.py-home) .md-content__button, body:has(.py-home) .md-content__inner > h1 { display:none; }
+.py-intro { padding: clamp(2rem,5vw,4rem) 0 1.9rem; text-align:center; }
+.py-eyebrow,.py-preview b,.py-flow b { font:600 .61rem/1.5 var(--md-code-font-family); color:var(--py-accent); letter-spacing:.09em; text-transform:uppercase; }
+.py-eyebrow span { display:inline-block; width:.45rem;height:.45rem; border-radius:100%; background:var(--py-accent); }
+.md-typeset .py-intro h1 { margin:.8rem auto; font-size:clamp(1.75rem,5vw,3.45rem); line-height:1.06; letter-spacing:-.056em; font-weight:750; }
+.py-intro em { color:var(--py-accent); font-style:normal; }
+.md-typeset .py-intro p { max-width:32rem; margin:1rem auto; font-size:.91rem; }
+.py-actions,.py-choices,.py-hint { display:flex; align-items:center; gap:.5rem; flex-wrap:wrap; }
+.py-actions { justify-content:center; margin-top:1.35rem; }
+.md-typeset .py-actions a { font-size:.74rem; font-weight:600; padding:.56rem 1rem; border-radius:.4rem; background:var(--py-soft); color:var(--py-accent); }
+.md-typeset .py-actions a:first-child { color:var(--md-default-bg-color); background:var(--py-accent); }
+.py-actions a:hover { box-shadow:0 0 0 2px var(--py-accent); }
+.py-preview { background:#102631; border:1px solid #294853; border-radius:.75rem; overflow:hidden; box-shadow:0 .75rem 2rem #06243216; color:#e0ebf0; }
+.py-choices,.py-hint { padding:.6rem 1rem; font-size:.69rem; }
+.py-choices button,.py-hint button { cursor:pointer; padding:.25rem .52rem; border-radius:.3rem; }
+.py-choices button[aria-pressed=true],.py-choices button:hover,.py-hint button:hover { background:#27505a; color:#98ffe1; }
+.md-typeset .py-choices a,.py-hint button { margin-left:auto; color:#8be7ca; }
+.py-codepair,.py-flow { display:grid; grid-template-columns:repeat(2,minmax(0,1fr)); }
+.py-codepair section { padding:1rem 1.3rem; border-block:1px solid #314a56; background:#0b1e28; }
+.py-codepair section+section { border-left:1px solid #314a56; }
+.py-preview b { color:#99b4c2; }
+.md-typeset .py-preview pre { background:transparent; color:#d7ebf2; margin:.65rem 0; font-size:clamp(.63rem,1.2vw,.76rem); line-height:1.6; white-space:pre-wrap; overflow-wrap:anywhere; min-height:7.25em; }
+.py-preview pre span { color:#9be8bd; }
+.py-preview pre strong { color:#acbaff; font-weight:500; }
+.md-typeset .py-hint code { color:#e5f5ff; background:none; font-size:.68rem; }
+.py-hint[data-error=true] code { color:#ffb0a1; }
+.py-section { margin:3rem 0 2rem; }
+.py-flow { grid-template-columns:repeat(3,minmax(0,1fr)); gap:1.5rem; }
+.py-flow section { border-top:2px solid var(--py-accent); padding-top:1rem; font-size:.76rem; }
+.md-typeset .py-flow h3 { margin:.5rem 0; font-weight:650; }
+#py-live iframe { width:100%; height:22rem; border:1px solid var(--md-default-fg-color--lightest); border-radius:.6rem; margin-top:1rem; }
+@media(max-width:760px) {
+ .py-flow,.py-codepair { grid-template-columns:1fr; }
+ .py-codepair section { padding:.65rem .85rem; }
+ .py-choices,.py-hint { padding:.5rem; gap:.2rem; }
+ .py-choices button { padding:.25rem .36rem; }
+ .md-typeset .py-preview pre { min-height:0; }
+ .py-hint button,.md-typeset .py-choices a { margin-left:0; }
+}
+.py-choices button { color:#d8e6ed; }
+.md-header .md-search__button { background:#ffffff16; color:#e4eff3; }
+.md-typeset .py-actions a { text-decoration:none; }
+@media(max-width:480px) {
+ .py-eyebrow { font-size:.54rem; letter-spacing:.04em; }
+ .md-typeset .py-intro h1 { font-size:7.45vw; }
+ .py-intro { padding:1.5rem 0; }
+ .md-typeset .py-intro p { font-size:.82rem; }
+}

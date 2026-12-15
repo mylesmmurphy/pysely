@@ -8,19 +8,25 @@ from uuid import uuid4
 from pysely.errors import InvalidQueryError, NoResultError
 from pysely.expression import Expression
 from pysely.operation_node import (
+    AggregateNode,
+    AliasNode,
     AndNode,
     BinaryOperationNode,
+    IdentifierNode,
     JoinKind,
     JoinNode,
     NotNode,
+    OperationNodeTransformer,
     OrderByItemNode,
     OrNode,
+    ReferenceNode,
+    SelectAllNode,
     SelectQueryNode,
     SetOperationNode,
 )
 from pysely.query_compiler import CompiledQuery
 from pysely.query_executor import QueryExecutor
-from pysely.schema import Schema, table_node
+from pysely.schema import Schema, split_alias, table_node
 
 DatabaseT = TypeVar("DatabaseT")
 ScopeT = TypeVar("ScopeT")
@@ -91,6 +97,33 @@ class ExpressionBuilder(Generic[ColumnsT]):
 ExpressionCallback: TypeAlias = Callable[[ExpressionBuilder[Any]], Expression[bool]]
 
 
+class _JoinQualifier(OperationNodeTransformer):
+    """Keep references bound to their original source when adding a join."""
+
+    def __init__(self, schema: Schema, scope: dict[str, str], table: str) -> None:
+        incoming = schema.tables[split_alias(table)[0]]
+        self._owners = {
+            column: alias
+            for alias, source in scope.items()
+            for column in incoming.keys() & schema.tables[source].keys()
+        }
+
+    def qualify(self, query: SelectQueryNode) -> SelectQueryNode:
+        if not self._owners:
+            return query
+        return cast(SelectQueryNode, super().transform_SelectQueryNode(query))
+
+    def transform_SelectQueryNode(self, node: SelectQueryNode) -> SelectQueryNode:
+        # A nested query (including a set operand) has its own scope.
+        return node
+
+    def transform_ReferenceNode(self, node: ReferenceNode) -> ReferenceNode:
+        owner = self._owners.get(node.column.name)
+        if node.table or owner is None:
+            return node
+        return replace(node, table=tuple(IdentifierNode(p) for p in owner.split(".")))
+
+
 @dataclass(frozen=True)
 class SchemaQueryBuilder(Generic[DatabaseT, ScopeT, RowT]):
     _node: SelectQueryNode
@@ -108,6 +141,79 @@ class SchemaQueryBuilder(Generic[DatabaseT, ScopeT, RowT]):
             schema.add_table({}, name),
             uuid4().hex,
         )
+
+    def aggregate(self, function: str, column: str, alias: str) -> Self:
+        if function not in {"count", "sum", "avg", "min", "max"} or not alias:
+            raise InvalidQueryError("Expected an aggregate and a result alias")
+        q = self
+        argument = (
+            SelectAllNode()
+            if function == "count" and column == "*"
+            else q._schema.reference(q._scope, column)
+        )
+        item = AliasNode(AggregateNode(function, argument), IdentifierNode(alias))
+        return replace(
+            self, _node=replace(q._node, selections=(*q._node.selections, item))
+        )
+
+    def derive(
+        self, name: str, *, cte: bool
+    ) -> SchemaQueryBuilder[object, object, dict[str, object]]:
+        if not name.isidentifier():
+            raise InvalidQueryError("Expected a simple query name")
+        fields: dict[str, object] = {}
+        for item in self._node.selections:
+            if isinstance(item, AliasNode):
+                key = item.alias.name
+            elif isinstance(item, ReferenceNode):
+                key = item.column.name
+            else:
+                raise InvalidQueryError("Derived columns require names")
+            if key in fields:
+                raise InvalidQueryError("Derived columns require unique names")
+            fields[key] = object
+        if not fields:
+            raise InvalidQueryError("Select columns before deriving a query")
+        outer = (
+            SchemaQueryBuilder[object, object, dict[str, object]]
+            .from_name(name, self._executor, Schema({name: fields}))
+            .select(tuple(fields))
+        )
+        return replace(
+            outer, _node=replace(outer._node, source_query=self._node, source_cte=cte)
+        )
+
+    def page(
+        self, key: str, after: object, size: int
+    ) -> SchemaQueryBuilder[DatabaseT, ScopeT, RowT]:
+        node = self._node
+        if (
+            size < 1
+            or node.order_by
+            or node.offset is not None
+            or node.limit is not None
+            or node.set_operations
+            or node.group_by
+        ):
+            raise InvalidQueryError(
+                "Use a positive page size and an unordered, unpaged simple query"
+            )
+        q: SchemaQueryBuilder[DatabaseT, ScopeT, RowT] = self
+        q._schema.reference(q._scope, key)
+        if after is not None:
+            q = q.where(key, ">", after)
+        return q.order_by(key).limit(size)
+
+    def cursor_label(self, key: str) -> str:
+        ref = self._schema.reference(self._scope, key)
+        if not any(
+            isinstance(item, ReferenceNode)
+            and item.column == ref.column
+            and (item.table == ref.table or not item.table or not ref.table)
+            for item in self._node.selections
+        ):
+            raise InvalidQueryError("Select the cursor column without an alias")
+        return ref.column.name
 
     def _builder(self, scope: dict[str, str]) -> ExpressionBuilder[Any]:
         return ExpressionBuilder(self._schema, scope)
@@ -234,10 +340,11 @@ class SchemaQueryBuilder(Generic[DatabaseT, ScopeT, RowT]):
             self._schema.reference(scope, right),
         )
         join = JoinNode(table_node(table), on, kind)
+        node = _JoinQualifier(self._schema, self._scope, table).qualify(self._node)
         return replace(
             self,
             _scope=scope,
-            _node=replace(self._node, joins=(*self._node.joins, join)),
+            _node=replace(node, joins=(*node.joins, join)),
         )
 
     def inner_join(

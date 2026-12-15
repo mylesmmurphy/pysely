@@ -20,16 +20,20 @@ Pysely is pre-alpha. These docs use `main`, not an older PyPI release.
 
 Using PostgreSQL or MySQL? See [Dialects](dialects.md).
 
+For a fresh project, run `pysely init` to create a starting schema and
+stub, then `pysely dev` to refresh the stub as you edit. The walkthrough
+below shows the manual setup with a different example schema.
+
 ## 2. Describe a table
 
 Create `dbschema.py`:
 
 ```python
-from pysely import SchemaDefinition
+from pysely import Generated, SchemaDefinition
 
 
 class PersonTable:
-    id: int
+    id: Generated[int]
     first_name: str
 
 
@@ -39,6 +43,7 @@ class DatabaseSchema(SchemaDefinition):
 
 `person` is the SQL table name. Its attributes describe column names and Python types.
 
+`Generated[int]` means the database can supply the ID. Reads still return an `int`.
 These declarations do not create or migrate database tables.
 
 ## 3. Generate editor types
@@ -73,9 +78,7 @@ async def main() -> None:
         await database.execute(
             "create table person (id integer primary key, first_name text not null)"
         )
-        await database.execute(
-            "insert into person (id, first_name) values (?, ?)", (1, "Ada")
-        )
+        await db.insert_into("person").values({"first_name": "Ada"}).execute()
 
         row = await (
             db.select_from("person")

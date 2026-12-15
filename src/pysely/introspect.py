@@ -4,11 +4,10 @@
 would write by hand, so ``pysely typgen`` and the rest of the pipeline do not
 care where the tables came from. Connection details never reach the output.
 
-Nullability becomes ``X | None``. Defaults, generated columns, primary keys and
-foreign keys are recorded as comments: typed writes are not implemented yet,
-so the annotation describes what a select reads back, not what an insert may
-omit. Enum columns become ``Literal[...]``. A SQL type with no known Python
-counterpart is an error unless ``--unknown object`` is given.
+Nullability becomes ``X | None``. ``Generated[X]`` marks a writable column with
+a database default, and ``GeneratedAlways[X]`` marks a read-only column. Enum
+columns become ``Literal[...]``. A SQL type with no known Python counterpart
+is an error unless ``--unknown object`` is given.
 """
 
 from __future__ import annotations
@@ -54,10 +53,13 @@ class IntrospectedColumn:
     nullable: bool
     default: str | None = None
     generated: bool = False
+    """Computed column or identity generated always."""
     primary_key: bool = False
     foreign_key: str | None = None
     """``table.column`` this column references."""
     enum_values: tuple[str, ...] = ()
+    implicit_default: bool = False
+    """The server can fill this writable column without a DEFAULT expression."""
 
 
 @dataclass(frozen=True, slots=True)
@@ -229,6 +231,7 @@ def render_tables(
     """Emit ``tables.py`` source for the introspected tables."""
     overrides = dict(overrides or {})
     imports: set[str] = set()
+    pysely_imports = {"SchemaDefinition"}
     literal_needed = False
     problems: list[str] = []
     classes: list[str] = []
@@ -275,9 +278,13 @@ def render_tables(
             if column.foreign_key:
                 notes.append(f"references {column.foreign_key}")
             if column.generated:
-                notes.append("generated")
-            elif column.default is not None:
-                notes.append(f"default {column.default}")
+                pysely_imports.add("GeneratedAlways")
+                annotation = f"GeneratedAlways[{annotation}]"
+            elif column.implicit_default or column.default is not None:
+                pysely_imports.add("Generated")
+                annotation = f"Generated[{annotation}]"
+                if column.default is not None:
+                    notes.append("default " + " ".join(column.default.splitlines()))
             comment = f"  # {'; '.join(notes)}" if notes else ""
             name = column.name
             if not name.isidentifier():
@@ -302,7 +309,7 @@ def render_tables(
     if imports:
         header += [*sorted(imports), ""]
     body = "\n\n\n".join(classes)
-    header += ["from pysely import SchemaDefinition", ""]
+    header += [f"from pysely import {', '.join(sorted(pysely_imports))}", ""]
     schema = [f"class {schema_class}(SchemaDefinition):"] + [
         f"    {_attribute(table.name)}: {_class_name(table.name)}" for table in tables
     ]
@@ -325,19 +332,34 @@ def introspect_sqlite(path: str) -> list[IntrospectedTable]:
         tables: list[IntrospectedTable] = []
         for name in names:
             foreign: dict[str, str] = {}
-            for row in connection.execute(f'pragma foreign_key_list("{name}")'):
+            for row in connection.execute(
+                "select * from pragma_foreign_key_list(?)", (name,)
+            ):
                 foreign[str(row[3])] = f"{row[2]}.{row[4]}"
-            columns = [
-                IntrospectedColumn(
-                    name=str(row[1]),
-                    sql_type=str(row[2]) or "text",
-                    nullable=not row[3] and not row[5],
-                    default=str(row[4]) if row[4] is not None else None,
-                    primary_key=bool(row[5]),
-                    foreign_key=foreign.get(str(row[1])),
+            # Only a rowid alias lacks a separate primary-key index. This also
+            # excludes WITHOUT ROWID, composite keys and INTEGER PRIMARY KEY DESC.
+            pk_index = connection.execute(
+                "select 1 from pragma_index_list(?) where origin = 'pk'", (name,)
+            ).fetchone()
+            columns: list[IntrospectedColumn] = []
+            for column, sql_type, required, default, pk, hidden in connection.execute(
+                'select name, type, "notnull", dflt_value, pk, hidden '
+                "from pragma_table_xinfo(?) where hidden != 1 order by cid",
+                (name,),
+            ):
+                rowid = pk == 1 and sql_type.upper() == "INTEGER" and pk_index is None
+                columns.append(
+                    IntrospectedColumn(
+                        name=column,
+                        sql_type=sql_type or "text",
+                        nullable=not required and not rowid,
+                        default=default,
+                        generated=hidden in (2, 3),
+                        primary_key=bool(pk),
+                        foreign_key=foreign.get(column),
+                        implicit_default=rowid,
+                    )
                 )
-                for row in connection.execute(f'pragma table_info("{name}")')
-            ]
             tables.append(IntrospectedTable(name, tuple(columns)))
         return tables
     finally:
@@ -359,7 +381,7 @@ async def introspect_postgres(
             """
             select c.table_name, c.column_name, c.data_type, c.udt_name,
                    c.is_nullable = 'YES' as nullable, c.column_default,
-                   c.is_generated = 'ALWAYS' or c.is_identity = 'YES' as generated,
+                   c.is_generated, c.identity_generation,
                    c.ordinal_position
             from information_schema.columns c
             join information_schema.tables t
@@ -419,7 +441,9 @@ async def introspect_postgres(
                 sql_type=sql_type,
                 nullable=bool(row["nullable"]),
                 default=row["column_default"],
-                generated=bool(row["generated"]),
+                generated=row["is_generated"] == "ALWAYS"
+                or row["identity_generation"] == "ALWAYS",
+                implicit_default=row["identity_generation"] == "BY DEFAULT",
                 primary_key=pair in primary,
                 foreign_key=foreign.get(pair),
                 enum_values=enum_values,
@@ -473,14 +497,18 @@ async def introspect_mysql(database: str, **connect: Any) -> list[IntrospectedTa
         enum_values: tuple[str, ...] = ()
         if str(data_type).lower() == "enum":
             enum_values = tuple(re.findall(r"'((?:[^']|'')*)'", str(column_type)))
-        generated = "generated" in str(extra).lower() or "auto_increment" in str(extra)
+        flags = str(extra).lower().split()
         grouped.setdefault(str(table), []).append(
             IntrospectedColumn(
                 name=str(column),
                 sql_type=str(data_type),
                 nullable=bool(nullable),
                 default=str(default) if default is not None else None,
-                generated=generated,
+                # DEFAULT_GENERATED is one token. Computed columns instead
+                # report VIRTUAL GENERATED or STORED GENERATED.
+                generated="generated" in flags,
+                implicit_default="auto_increment" in flags
+                or "default_generated" in flags,
                 primary_key=str(key) == "PRI",
                 foreign_key=foreign.get((str(table), str(column))),
                 enum_values=enum_values,

@@ -3,12 +3,11 @@ repos:
     hooks:
       - id: pysely-typgen
         name: pysely typgen
-        description: Regenerate the playground's typed interface from its schema.
-        entry: >-
-          uv run pysely typgen docs/assets/examples/schema.py
+        description: Update adjacent stubs for the changed Pysely schemas.
+        entry: uv run pysely typgen
         language: system
-        pass_filenames: false
-        files: ^docs/assets/examples/(schema|database)\.py$
+        require_serial: true
+        files: ^(docs/assets/examples/schema|examples/stubs/dbschema|test/fixtures/schema)\.py$
       - id: ruff-check
         name: ruff check
         entry: uv run ruff check --force-exclude

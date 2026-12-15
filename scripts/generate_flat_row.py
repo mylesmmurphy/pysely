@@ -23,8 +23,7 @@ def render() -> str:
         'FieldsT = TypeVarTuple("FieldsT")',
         'RestT = TypeVarTuple("RestT")',
         "class Field(Generic[K, V]): ...",
-        "class FlatRow(Mapping[str, object], Generic[StarT, *FieldsT]):",
-        "    def __init__(self, data: Mapping[str, object]) -> None: ...",
+        "class RowMapping(Mapping[str, object], Generic[StarT, *FieldsT]):",
     ]
     for method in ("__getitem__", "get"):
         for depth in range(DEPTH):
@@ -35,7 +34,7 @@ def render() -> str:
                 lines.extend(
                     [
                         "    @overload",
-                        f"    def {method}(self: FlatRow[{star}, {fields}], "
+                        f"    def {method}(self: RowMapping[{star}, {fields}], "
                         f"key: K{default}) -> {result}: ...",
                     ]
                 )
@@ -45,6 +44,8 @@ def render() -> str:
             "    def get(self, key: str, default: object = None) -> object: ...",
             "    def __iter__(self) -> Iterator[str]: ...",
             "    def __len__(self) -> int: ...",
+            "class FlatRow(RowMapping[StarT, *FieldsT], Generic[StarT, *FieldsT]):",
+            "    def __init__(self, data: Mapping[str, object]) -> None: ...",
             "    def to_dict(self) -> dict[str, object]: ...",
         ]
     )

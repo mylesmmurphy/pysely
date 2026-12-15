@@ -8,7 +8,7 @@ from dataclasses import dataclass, replace
 from typing import Any, Generic, Self, TypeVar, TypeVarTuple, cast
 
 from pysely.dialect import Dialect
-from pysely.errors import NoResultError
+from pysely.errors import InvalidQueryError, NoResultError
 from pysely.expression import Expression
 from pysely.flat_row import FlatRow
 from pysely.operation_node import JoinKind
@@ -46,6 +46,38 @@ class QueryCore(Generic[ColumnsT, StarT, *FieldsT]):
 
     def select_as(self, source: ColumnsT, alias: str) -> Self:
         return replace(self, _query=self._query.select_as(source, alias))
+
+    def aggregate(self, function: str, column: str, alias: str) -> Self:
+        return replace(self, _query=self._query.aggregate(function, column, alias))
+
+    def _derive(self, name: str, *, cte: bool) -> FlatQuery[str, StarT, *FieldsT]:
+        return FlatQuery(self._query.derive(name, cte=cte))
+
+    def as_cte(self, name: str) -> FlatQuery[str, StarT, *FieldsT]:
+        return self._derive(name, cte=True)
+
+    def as_subquery(self, name: str) -> FlatQuery[str, StarT, *FieldsT]:
+        return self._derive(name, cte=False)
+
+    def page(self, key: ColumnsT, *, after: object = None, size: int = 100) -> Self:
+        """Seek on an ascending, unique, non-null column."""
+        return replace(self, _query=self._query.page(key, after, size))
+
+    async def stream(
+        self, key: ColumnsT, *, after: object = None, batch_size: int = 100
+    ) -> AsyncGenerator[FlatRow[StarT, *FieldsT], None]:
+        """Read one keyset page at a time, without holding a cursor across yields."""
+        label = self._query.cursor_label(key)
+        while True:
+            rows = await self.page(key, after=after, size=batch_size).execute()
+            for row in rows:
+                cursor = row.to_dict()[label]
+                if cursor is None or cursor == after:
+                    raise InvalidQueryError("Cursor must be unique and non-null")
+                after = cursor
+                yield row
+            if len(rows) < batch_size:
+                return
 
     def where_ref(
         self, left: ColumnsT, operator: ReferenceOperator, right: ColumnsT

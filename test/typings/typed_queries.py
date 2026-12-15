@@ -9,6 +9,7 @@ from __future__ import annotations
 from datetime import date
 from typing import Literal, TypeVarTuple, assert_type
 
+from pysely import DeleteResult, InsertResult, UpdateResult
 from test.fixtures.dialects import postgres_dialect
 from test.fixtures.schema import (
     DatabaseClient,
@@ -205,3 +206,59 @@ async def paged() -> None:
         .execute()
     )
     assert_type(united[0]["first_name"], str)
+
+
+async def writes() -> None:
+    insert = db.insert_into("person").values({"first_name": "Ada", "status": "active"})
+    assert_type(await insert.execute(), InsertResult)
+    insert.values({"first_name": "Lin", "status": "inactive"})
+    row = (
+        await insert.returning("person.id")
+        .returning("last_name")
+        .execute_take_first_or_throw()
+    )
+    assert_type(row["id"], int)
+    assert_type(row["last_name"], str | None)
+    many = await insert.returning("status").execute()
+    assert_type(many[0]["status"], Literal["active", "inactive"])
+    listed = await insert.returning(["id", "first_name"]).execute()
+    assert_type(listed[0]["id"], object)
+    db.insert_into("person").values(
+        {"id": 2, "first_name": "Grace", "last_name": None, "status": "active"}
+    )
+
+    update = db.update_table("person").where("id", "=", 1).set({"last_name": None})
+    assert_type(await update.execute(), UpdateResult)
+    updated = await update.returning("id").where("status", "in", ["active"]).execute()
+    assert_type(updated[0]["id"], int)
+    delete = db.delete_from("toy").where_ref("pet_id", "=", "id")
+    assert_type(await delete.execute(), DeleteResult)
+    deleted = (
+        await delete.returning("total")
+        .where("price", ">", 0.0)
+        .execute_take_first_or_throw()
+    )
+    assert_type(deleted["total"], float)
+    async with db.transaction() as tx:
+        assert_type(
+            await tx.delete_from("pet").where("born", "is", None).execute(),
+            DeleteResult,
+        )
+
+
+async def analytics() -> None:
+    q = (
+        db.select_from("person")
+        .aggregate("count", "*", "n")
+        .aggregate("max", "id", "last")
+    )
+    row = await q.as_cte("stats").where("n", ">", 1).execute_take_first_or_throw()
+    assert_type(row["n"], int)
+    assert_type(row["last"], int | None)
+    sub = await q.as_subquery("stats").execute_take_first_or_throw()
+    assert_type(sub["n"], int)
+    async for item in db.select_from("person").select("id").stream("id"):
+        assert_type(item["id"], int)
+    db.insert_into("person").values_many(
+        [{"first_name": "A", "status": "active"}]
+    ).on_conflict("id", update=["status"])

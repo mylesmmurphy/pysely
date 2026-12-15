@@ -190,7 +190,7 @@ test("restores styled Monaco through docs and browser history", async ({ page })
   await expect(editor).toHaveCSS("position", "relative");
 
   await page.getByRole("link", { name: "Pysely", exact: true }).first().click();
-  await page.locator('a[href$="/queries/"]').first().click();
+  await page.getByRole("link", { name: "Read the query guide →" }).click();
   await expect(page).toHaveURL(/\/queries\/$/);
   await page.locator('a[href$="/playground/"]').first().click();
   await expect(editor).toBeVisible();
@@ -357,4 +357,104 @@ test("preserves Pyright diagnostics for an invalid where column", async ({ page 
   ]));
   const marker = (await markers()).find((item: any) => item.code === "reportArgumentType")!;
   expect(marker.start).toBe(marker.end);
+});
+
+test("suggests returning columns for the target table", async ({ page }) => {
+  await page.goto("/playground/");
+  await expect(page.locator("#playground-intelligence-status")).toContainText("suggestions ready");
+  await replaceQuery(page, `${prefix}db.update_table("person").set({"status": "active"}).returning("")`);
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("ArrowLeft");
+  await page.keyboard.press("Control+Space");
+  const suggestions = page.locator(".suggest-widget.visible");
+  await expect(suggestions).toContainText("first_name");
+  await expect(suggestions).not.toContainText("species");
+});
+
+test("runs SQLite samples and displays inferred types", async ({ page }) => {
+  await page.goto("/playground/?example=aggregate");
+  await expect(page.locator("#playground-status")).toHaveText("Compiled", {timeout: 35000});
+  await page.locator("#playground-tab-types").click();
+  await expect(page.locator("#playground-types")).toContainText("pets  ·  int");
+  await page.locator("#playground-execute").click();
+  await expect(page.locator("#playground-results th")).toHaveText(["owner_id", "pets"], {timeout: 15000});
+  await expect(page.locator("#playground-results tr")).toHaveCount(3);
+});
+
+test("shared Python waits for review", async ({ page }) => {
+  const files = JSON.stringify(["raise ValueError('do not run')","compiled = 1","sqlite"]);
+  await page.goto("/playground/#code=" + encodeURIComponent(files));
+  await expect(page.locator("#playground-review")).toBeVisible();
+  await expect(page.locator("#playground-intelligence-status")).toContainText("suggestions ready");
+  await expect(page.locator("#playground-status")).toHaveText("Review before running");
+  await expect(page.locator("#playground-error")).toBeHidden();
+});
+
+test("homepage switches examples and opens real autocomplete", async ({ page }) => {
+  await page.goto("/");
+  await page.locator('[data-sample="join"]').click();
+  await expect(page.locator(".py-hint")).toContainText("str | None");
+  await expect(page.locator("#py-sql")).toContainText("left join");
+  await page.locator("#py-demo").click();
+  const demo = page.frameLocator("#py-live iframe");
+  await expect(demo.locator("#playground-intelligence-status")).toContainText("suggestions ready");
+  await expect(demo.locator(".suggest-widget.visible")).toContainText("first_name");
+});
+
+test("restoring the last valid schema clears stale diagnostics", async ({ page }) => {
+  await page.goto("/playground/");
+  await expect(page.locator("#playground-status")).toHaveText("Compiled", {timeout: 35000});
+  await page.locator("#playground-tab-generated").click();
+  const original = await page.evaluate(() => {
+    const m = (window as any).monaco;
+    const model = m.editor.getModel(m.Uri.parse("file:///workspace/schema.py"));
+    const text = model.getValue();
+    model.setValue("class Incomplete(");
+    return text;
+  });
+  await expect(page.locator("#playground-generated-code")).toContainText("Not regenerated");
+  await page.locator("#playground-error").click();
+  await page.evaluate(text => {
+    const m = (window as any).monaco;
+    m.editor.getModel(m.Uri.parse("file:///workspace/schema.py")).setValue(text);
+  }, original);
+  await expect(page.locator("#playground-status")).toHaveText("Compiled");
+  await expect(page.locator("#playground-generated-code")).not.toContainText("Not regenerated");
+});
+
+test("copies SQL and restores edits without auto-running a draft", async ({page}) => {
+  await page.addInitScript(() => {
+    Object.defineProperty(navigator, "clipboard", {value: {
+      writeText: async (text: string) => { (window as any).lastCopy = text; }
+    }});
+  });
+  await page.goto("/playground/?example=select");
+  await expect(page.locator("#playground-status")).toHaveText("Compiled", {timeout: 35000});
+  await page.locator("#playground-copy").click();
+  expect(await page.evaluate(() => (window as any).lastCopy)).toContain('Parameters: ["active"]');
+  const code = prefix + 'query = db.select_from("person").select("first_name")\ncompiled = query.compile()';
+  // Set the exact draft without depending on browser-specific paste indentation.
+  await page.evaluate(text => {
+    const m = (window as any).monaco;
+    m.editor.getModel(m.Uri.parse("file:///workspace/query.py")).setValue(text);
+  }, code);
+  await page.locator("#playground-share").click();
+  const link = new URL(await page.evaluate(() => (window as any).lastCopy));
+  expect(JSON.parse(new URLSearchParams(link.hash.slice(1)).get("code")!)[1]).toBe(code);
+  await page.reload();
+  await page.locator("#playground-restore").click();
+  await expect(page.locator("#playground-review")).toBeVisible();
+  await expect(page.locator("#playground-status")).toHaveText("Review before running");
+  expect(await page.evaluate(() => {
+    const m = (window as any).monaco;
+    return m.editor.getModel(m.Uri.parse("file:///workspace/query.py")).getValue();
+  })).toBe(code);
+});
+
+test("retries Python after an unavailable wheel manifest", async ({page}) => {
+  await page.route("**/wheels/current.json*", route => route.fulfill({status:503,body:"unavailable"}), {times:1});
+  await page.goto("/playground/");
+  await expect(page.locator("#playground-error")).toContainText("wheel metadata", {timeout: 20000});
+  await page.locator("#playground-run").click();
+  await expect(page.locator("#playground-status")).toHaveText("Compiled", {timeout: 20000});
 });

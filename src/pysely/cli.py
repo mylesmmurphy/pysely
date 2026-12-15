@@ -5,15 +5,51 @@ from __future__ import annotations
 import argparse
 import asyncio
 import sys
+import time
 from collections.abc import Sequence
 from pathlib import Path
+from tempfile import NamedTemporaryFile
 
 from pysely.typgen import SchemaError, generate
 
 
 def _typgen(arguments: argparse.Namespace) -> int:
-    schema: Path = arguments.schema
-    output: Path = arguments.output or schema.with_suffix(".pyi")
+    schemas: list[Path] = arguments.schema
+    if arguments.output is not None and len(schemas) != 1:
+        print("pysely: --output requires exactly one schema", file=sys.stderr)
+        return 2
+    if arguments.watch:
+        if any(path.suffix != ".py" for path in schemas) or (
+            arguments.output is not None
+            and arguments.output.resolve() != schemas[0].with_suffix(".pyi").resolve()
+        ):
+            print(
+                "pysely: watch requires .py schemas and adjacent stubs", file=sys.stderr
+            )
+            return 2
+        previous: dict[Path, bytes | None] = {}
+        try:
+            while True:
+                for schema in schemas:
+                    try:
+                        content = schema.read_bytes()
+                    except OSError:
+                        content = None
+                    if schema not in previous or previous[schema] != content:
+                        previous[schema] = content
+                        _typgen_schema(schema, arguments.output, check=False)
+                time.sleep(0.4)
+        except KeyboardInterrupt:
+            return 0
+    # Check every file, even after a stale stub (1) or an invalid schema (2).
+    return max(
+        _typgen_schema(schema, arguments.output, check=arguments.check)
+        for schema in schemas
+    )
+
+
+def _typgen_schema(schema: Path, output: Path | None, *, check: bool) -> int:
+    output = output or schema.with_suffix(".pyi")
     if (
         schema.suffix != ".py"
         or output.resolve() != schema.with_suffix(".pyi").resolve()
@@ -25,31 +61,40 @@ def _typgen(arguments: argparse.Namespace) -> int:
         return 2
     try:
         source = schema.read_text()
-    except OSError as error:
-        print(f"pysely: cannot read {schema}: {error}", file=sys.stderr)
-        return 2
-    try:
         generated = generate(source, source_name=str(schema), output=str(output))
-    except (SchemaError, SyntaxError) as error:
+    except (OSError, UnicodeError, SchemaError, SyntaxError) as error:
         print(f"pysely: {schema}: {error}", file=sys.stderr)
         return 2
 
-    if arguments.check:
-        current = output.read_text() if output.exists() else None
-        if current == generated:
+    try:
+        if not check:
+            if output.exists() and output.read_text() == generated:
+                return 0
+            _atomic_write(output, generated)
+            print(f"pysely: wrote {output}", flush=True)
             return 0
-        reason = "is out of date" if current is not None else "does not exist"
-        print(
-            f"pysely: {output} {reason}; run `pysely typgen "
-            f"{schema} --output {output}`",
-            file=sys.stderr,
-        )
-        return 1
+        current = output.read_text() if output.exists() else None
+    except (OSError, UnicodeError) as error:
+        print(f"pysely: {output}: {error}", file=sys.stderr)
+        return 2
+    if current == generated:
+        return 0
+    reason = "is out of date" if current is not None else "does not exist"
+    print(f"pysely: {output} {reason}. Run `pysely typgen {schema}`", file=sys.stderr)
+    return 1
 
-    output.parent.mkdir(parents=True, exist_ok=True)
-    output.write_text(generated)
-    print(f"pysely: wrote {output}")
-    return 0
+
+def _atomic_write(output: Path, generated: str) -> None:
+    with NamedTemporaryFile(mode="w", dir=output.parent, delete=False) as stream:
+        temporary = Path(stream.name)
+        try:
+            stream.write(generated)
+            stream.close()
+            if output.exists():
+                temporary.chmod(output.stat().st_mode & 0o777)
+            temporary.replace(output)
+        finally:
+            temporary.unlink(missing_ok=True)
 
 
 def _introspect(arguments: argparse.Namespace) -> int:
@@ -114,19 +159,28 @@ def main(argv: Sequence[str] | None = None) -> int:
     commands = parser.add_subparsers(dest="command", required=True)
     typgen = commands.add_parser(
         "typgen",
-        help="write an adjacent type stub for a handwritten schema",
+        help="write adjacent type stubs for one or more handwritten schemas",
     )
-    typgen.add_argument("schema", type=Path, help="module containing table classes")
+    typgen.add_argument(
+        "schema", type=Path, nargs="+", help="Python modules containing table classes"
+    )
     typgen.add_argument(
         "-o",
         "--output",
         type=Path,
-        help="adjacent .pyi output (defaults to the schema path with .pyi suffix)",
+        help="explicit adjacent .pyi path (single schema only)",
     )
-    typgen.add_argument(
+    init = commands.add_parser("init", help="create a starter schema and stub")
+    init.add_argument("path", type=Path, nargs="?", default=Path("dbschema.py"))
+    dev = commands.add_parser("dev", help="watch schemas and refresh their stubs")
+    dev.add_argument("schema", type=Path, nargs="*", default=[Path("dbschema.py")])
+    dev.set_defaults(watch=True, check=False, output=None)
+    mode = typgen.add_mutually_exclusive_group()
+    mode.add_argument("--watch", action="store_true", help="refresh on schema edits")
+    mode.add_argument(
         "--check",
         action="store_true",
-        help="exit non-zero when the output is missing or out of date",
+        help="report all missing or stale stubs without writing files",
     )
     introspect = commands.add_parser(
         "introspect",
@@ -162,7 +216,21 @@ def main(argv: Sequence[str] | None = None) -> int:
         help="what to do with a SQL type that has no Python mapping",
     )
     arguments = parser.parse_args(argv)
-    if arguments.command == "typgen":
+    if arguments.command == "init":
+        path = Path(arguments.path)
+        if path.suffix != ".py" or path.with_suffix(".pyi").exists():
+            parser.error("choose a new .py schema with no existing stub")
+        try:
+            with path.open("x") as stream:
+                stream.write(
+                    "from pysely import Generated, SchemaDefinition\n\n\n"
+                    "class PersonTable:\n    id: Generated[int]\n    name: str\n\n\n"
+                    "class DatabaseSchema(SchemaDefinition):\n    person: PersonTable\n"
+                )
+        except OSError as error:
+            parser.error(str(error))
+        return _typgen_schema(path, None, check=False)
+    if arguments.command in {"typgen", "dev"}:
         return _typgen(arguments)
     if arguments.command == "introspect":
         return _introspect(arguments)

@@ -92,6 +92,7 @@ class SqliteDriver:
         self._destroyed = False
         self._init_lock = asyncio.Lock()
         self._connection_lock = asyncio.Lock()
+        self._owner: asyncio.Task[object] | None = None
 
     @property
     def binding_profile_name(self) -> str:
@@ -112,19 +113,30 @@ class SqliteDriver:
             self._connection = SqliteConnection(self._database)
 
     async def acquire_connection(self) -> DatabaseConnection:
+        self._check_reentry()
         await self.init()
         await self._connection_lock.acquire()
         if self._connection is None:
             self._connection_lock.release()
             raise RuntimeError("SQLite driver failed to initialize")
+        self._owner = asyncio.current_task()
         return self._connection
+
+    def _check_reentry(self) -> None:
+        if self._owner is not None and self._owner is asyncio.current_task():
+            raise PyselyError(
+                "This task already holds the SQLite connection. "
+                "Use the scoped client and close the root client after the scope exits."
+            )
 
     async def release_connection(self, connection: DatabaseConnection) -> None:
         if connection is not self._connection:
             raise ValueError("Connection does not belong to this driver")
+        self._owner = None
         self._connection_lock.release()
 
     async def destroy(self) -> None:
+        self._check_reentry()
         async with self._init_lock, self._connection_lock:
             self._destroyed = True
             if self._database:

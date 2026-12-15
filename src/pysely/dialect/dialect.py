@@ -8,6 +8,18 @@ from pysely.dialect.sqlite import SqliteDatabaseProvider, SqliteDriver
 from pysely.driver import Driver
 from pysely.query_compiler import BindingProfile, QueryCompiler
 
+POSTGRES_PROFILE = BindingProfile("postgres-asyncpg", "${position}")
+MYSQL_PROFILE = BindingProfile(
+    "mysql-asyncmy",
+    "%s",
+    "`",
+    "`",
+    None,
+    supports_full_join=False,
+    offset_only_limit=2**64 - 1,
+)
+SQLITE_PROFILE = BindingProfile("sqlite-aiosqlite", "?", offset_only_limit=-1)
+
 
 @dataclass(frozen=True, slots=True)
 class Dialect:
@@ -21,22 +33,19 @@ class Dialect:
 class PostgresDialect(Dialect):
     def __init__(self, *, pool: PostgresPoolProvider) -> None:
         driver = PostgresDriver(pool)
-        super().__init__(BindingProfile("postgres-asyncpg", "${position}"), driver)
+        super().__init__(POSTGRES_PROFILE, driver)
 
 
 class MysqlDialect(Dialect):
     def __init__(self, *, pool: MysqlPoolProvider) -> None:
         driver = MysqlDriver(pool)
-        profile = BindingProfile(
-            "mysql-asyncmy", "%s", "`", "`", None, supports_full_join=False
-        )
-        super().__init__(profile, driver)
+        super().__init__(MYSQL_PROFILE, driver)
 
 
 class SqliteDialect(Dialect):
     def __init__(self, *, database: SqliteDatabaseProvider) -> None:
         driver = SqliteDriver(database)
-        super().__init__(BindingProfile("sqlite-aiosqlite", "?"), driver)
+        super().__init__(SQLITE_PROFILE, driver)
 
 
 class MssqlDialect(Dialect):

@@ -83,6 +83,7 @@ def test_stub_is_deterministic_and_contains_only_type_declarations() -> None:
         (SCHEMA.replace("(SchemaDefinition)", ""), "inherit SchemaDefinition"),
         (SCHEMA.replace("DatabaseSchema", "DatabaseClient"), "reserved"),
         (SCHEMA + '\nprint("do not execute")\n', "declarative"),
+        (SCHEMA + "\nclass _PersonSource: ...\n", "reserved"),
     ],
 )
 def test_rejects_invalid_schema(source: str, message: str) -> None:
@@ -265,9 +266,10 @@ def test_nullable_projection_keeps_scope_and_later_join_state(tmp_path: Path) ->
         for node in tree.body
         if isinstance(node, ast.ClassDef) and node.name == "DatabaseQuery"
     )
-    # Four nullable columns each contribute one select, not two.
+    # One signature per column, plus the fallback for sequences.
     methods = [node for node in joined.body if isinstance(node, ast.FunctionDef)]
-    assert sum(node.name == "select" for node in methods) == 13
+    assert sum(node.name == "select" for node in methods) == 9
+    assert sum(node.name == "select_as" for node in methods) == 9
     setup = (
         "from typing import assert_type\nfrom dbschema import DB\n"
         "from pysely import Dialect\n"
@@ -344,3 +346,27 @@ def test_nullable_projection_keeps_scope_and_later_join_state(tmp_path: Path) ->
             }
         assert result.returncode == 1, result.stdout + result.stderr
         assert errors == expected, result.stdout
+
+
+def test_generated_column_markers_follow_import_aliases() -> None:
+    source = """import pysely as sql
+from pysely import Generated as Default
+
+class ItemTable:
+    id: Default[int]
+    name: str
+    size: sql.GeneratedAlways[int | None]
+
+class DatabaseSchema(sql.SchemaDefinition):
+    item: ItemTable
+"""
+    item = parse_schema(source).tables[0]
+    identity, name, size = item.columns
+    assert identity.generated and not identity.read_only
+    assert not name.generated and not name.read_only
+    assert size.read_only and size.nullable and size.value == "int"
+    stub = generate(source)
+    assert "id: NotRequired[int]" in stub
+    for definition in ("ItemInsert", "ItemUpdate"):
+        fields = stub.split(f"class {definition}(", 1)[1].split("class ", 1)[0]
+        assert "size:" not in fields

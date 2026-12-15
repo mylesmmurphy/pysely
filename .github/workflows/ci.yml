@@ -2,6 +2,9 @@ name: CI
 
 on:
   push:
+    # Release tags run these same jobs through the publish workflow.
+    tags-ignore: ["v[0-9]*"]
+  workflow_call:
   pull_request:
 
 jobs:
@@ -9,7 +12,7 @@ jobs:
     runs-on: ubuntu-latest
     strategy:
       matrix:
-        python-version: ["3.11", "3.12", "3.13"]
+        python-version: ["3.11", "3.12", "3.13", "3.14", "3.15"]
     steps:
       - uses: actions/checkout@v4
       - uses: astral-sh/setup-uv@v6
@@ -21,12 +24,12 @@ jobs:
       - run: uv run ruff format --check .
       - name: Generated interface is up to date
         run: >-
-          uv run pysely typgen docs/assets/examples/schema.py --check
-          && uv run pysely typgen test/fixtures/schema.py --check
-          && uv run pysely typgen examples/stubs/dbschema.py --check
+          uv run pysely typgen --check docs/assets/examples/schema.py
+          test/fixtures/schema.py examples/stubs/dbschema.py
       - run: uv run mypy src/pysely test/fixtures/generated.py test/fixtures/schema.py
       - run: MYPYPATH=. uv run mypy --strict test/typings/portable.py test/typings/typed_queries.py
       - run: uv run pyright
+      - run: uv run pyright test/fixtures/schema.pyi examples/stubs/dbschema.pyi docs/assets/examples/schema.pyi
       - run: uv run pytest
       - run: uv run python scripts/check_parity.py
       - run: uv build --no-sources

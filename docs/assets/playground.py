@@ -4,7 +4,7 @@ import traceback
 import types
 
 from pysely import Dialect
-from pysely.query_compiler import BindingProfile
+from pysely.dialect.dialect import MYSQL_PROFILE, POSTGRES_PROFILE, SQLITE_PROFILE
 from pysely.typgen import generate
 
 SQL_CLAUSES = (
@@ -91,9 +91,9 @@ def format_sql(sql):
 
 
 PROFILES = {
-    "postgres": BindingProfile("postgres-asyncpg", "${position}"),
-    "mysql": BindingProfile("mysql-asyncmy", "%s", "`", "`", None),
-    "sqlite": BindingProfile("sqlite-aiosqlite", "?"),
+    "postgres": POSTGRES_PROFILE,
+    "mysql": MYSQL_PROFILE,
+    "sqlite": SQLITE_PROFILE,
 }
 
 
@@ -101,7 +101,33 @@ def compilation_dialect(name):
     return Dialect(PROFILES[name])
 
 
-def evaluate_playground(tables_code, query_code, dialect_name):
+def sample_results(compiled):
+    import sqlite3
+
+    db = sqlite3.connect(":memory:")
+    try:
+        db.executescript("""
+            create table person(id integer primary key, first_name text not null,
+                last_name text, status text not null);
+            create table pet(id integer primary key, owner_id integer not null,
+                name text not null, species text not null);
+            insert into person values (1,'Ada','Lovelace','active'),
+                (2,'Grace','Hopper','active'),(3,'Linus',null,'inactive');
+            insert into pet values (1,1,'Milo','dog'),(2,3,'Pip','cat');
+        """)
+        cursor = db.execute(compiled.sql, compiled.parameters)
+        rows = cursor.fetchmany(101)
+        return {
+            "columns": [c[0] for c in cursor.description or ()],
+            "rows": rows[:100],
+            "truncated": len(rows) > 100,
+            "affected": cursor.rowcount,
+        }
+    finally:
+        db.close()
+
+
+def evaluate_playground(tables_code, query_code, dialect_name, execute=False):
     schema_code = ""
     try:
         # Exactly what `pysely typgen` writes for these tables. The playground
@@ -119,31 +145,35 @@ def evaluate_playground(tables_code, query_code, dialect_name):
         namespace = {}
         exec(compile(query_code, "query.py", "exec"), namespace)
         compiled = namespace["compiled"]
+        if execute and dialect_name != "sqlite":
+            raise ValueError("Choose SQLite to run the sample")
+        fields = []
+        for item in getattr(compiled.query, "selections", ()) or getattr(
+            compiled.query, "returning", ()
+        ):
+            key = getattr(item, "alias", None) or getattr(item, "column", None)
+            if key:
+                fields.append(key.name)
         return json.dumps(
             {
                 "sql": format_sql(compiled.sql),
+                "fields": fields,
+                "results": sample_results(compiled) if execute else None,
                 "parameters": compiled.parameters,
                 "schema": schema_code,
             },
             default=str,
         )
     except Exception as error:
-        frames = traceback.extract_tb(error.__traceback__)
-        frame = next(
-            (
-                frame
-                for frame in reversed(frames)
-                if frame.filename in {"tables.py", "schema.py", "query.py"}
-            ),
-            None,
-        )
+        filename, line = "query.py", 1
+        for frame, lineno in traceback.walk_tb(error.__traceback__):
+            if frame.f_code.co_filename in {"tables.py", "schema.py", "query.py"}:
+                filename, line = frame.f_code.co_filename, lineno
         return json.dumps(
             {
                 "error": str(error),
-                "file": getattr(error, "filename", None)
-                or (frame.filename if frame else "query.py"),
-                "line": getattr(error, "lineno", None)
-                or (frame.lineno if frame else 1),
+                "file": getattr(error, "filename", None) or filename,
+                "line": getattr(error, "lineno", None) or line,
                 "schema": schema_code,
             }
         )

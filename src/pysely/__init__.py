@@ -35,6 +35,7 @@ from .query_builder import (
 )
 from .query_compiler import BindingProfile, CompiledQuery
 from .query_executor import QueryPlugin
+from .schema import Generated, GeneratedAlways
 from .schema_definition import SchemaDefinition
 
 __all__ = [
@@ -51,6 +52,8 @@ __all__ = [
     "ExpressionBuilder",
     "Field",
     "FlatRow",
+    "Generated",
+    "GeneratedAlways",
     "InsertQueryBuilder",
     "InsertResult",
     "InvalidQueryError",

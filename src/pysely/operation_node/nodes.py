@@ -37,6 +37,12 @@ class ValueListNode:
 
 
 @dataclass(frozen=True, slots=True)
+class AggregateNode:
+    function: str
+    argument: OperationNode
+
+
+@dataclass(frozen=True, slots=True)
 class AliasNode:
     node: OperationNode
     alias: IdentifierNode
@@ -108,6 +114,8 @@ class SelectQueryNode:
     limit: int | None = None
     offset: int | None = None
     set_operations: tuple[SetOperationNode, ...] = ()
+    source_query: SelectQueryNode | None = None
+    source_cte: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -115,6 +123,8 @@ class InsertQueryNode:
     into: TableNode
     columns: tuple[IdentifierNode, ...] = ()
     values: tuple[tuple[OperationNode, ...], ...] = ()
+    conflict: IdentifierNode | None = None
+    conflict_updates: tuple[IdentifierNode, ...] = ()
     returning: tuple[OperationNode, ...] = ()
 
 
@@ -139,6 +149,7 @@ OperationNode: TypeAlias = (
     | ReferenceNode
     | ValueNode
     | ValueListNode
+    | AggregateNode
     | AliasNode
     | BinaryOperationNode
     | IsNullNode

@@ -49,11 +49,21 @@ Stubs use deterministic compact formatting. Tests check their public signatures 
 
 ## Generator optimization follow-up
 
-Already-nullable columns use one projection overload, preserving the existing
-join state. Required columns retain separate normal and outer-join forms.
-
 The renderer emits final stub signatures directly. It no longer builds runtime
 wrappers or nested field types just to transform and discard them.
 
 Cross-table signature merging failed scope or inference checks in the tested
 prototypes. State aliases reduced bytes but slowed joined completions; neither was kept.
+
+## Join nullability in projection overloads
+
+After a left join from person to pet, the scope is a union of `_PersonSource[Never]`
+and `_PetSource[None]`. A projection matches the relevant source and adds its
+type argument to the declared value type. The result of selecting a required
+string from person is `str`, while one from pet is `str | None`.
+
+This keeps one joined `select` signature per column and one `select_as`
+signature per value and nullability group within a table. The existing
+conservative rule for right and full joins still applies to the whole row.
+Regenerate adjacent stubs together. Helpers that explicitly parameterize
+`DatabaseQuery` need to account for its changed type parameters.
